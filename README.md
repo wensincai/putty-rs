@@ -18,7 +18,9 @@
 | 端口转发 `-L` / `-D`（SOCKS5） | ✅ | `ssh/portfwd.c` |
 | 端口转发 `-R` | ⚠️ 见「已知差异」 | `ssh/portfwd.c` |
 | 代理（HTTP CONNECT / SOCKS5） | ✅ | `proxy/` |
-| GUI（egui）：终端渲染、会话管理、主题 | ✅ | `unix/window.c` `windows/window.c` |
+| GUI（egui）：终端渲染、会话管理、主题、多标签 | ✅ | `unix/window.c` `windows/window.c` |
+| 鼠标：选择复制（松开即复制）、右键粘贴、双击选词、三击选行、Shift/中键扩展、Alt 拖拽列选、Ctrl+C 语义 | ✅ | `windows/window.c` |
+| 鼠标上报远端（xterm 1000/1002/1003 + SGR 1006）：vim/htop/mc 里鼠标可用 | ✅ 自研 `pt-term` 模式跟踪 | `terminal/ldisc.c` `windows/window.c` |
 | Telnet / Serial / Rlogin / Raw 后端 | ❌ 未实现 | `telnet.c` `unix/serial.c` 等 |
 | SSH 服务端、连接共享、Pageant 服务端、bidi | ❌ 未实现 | `ssh/server.c` `ssh/sharing.c` `terminal/bidi.c` |
 
@@ -100,7 +102,7 @@ pt-gui
 
 ## 验证
 
-- `cargo test --workspace`：**40 项全绿**（known_hosts 匹配矩阵与通配符/否定、指纹向量、Digest… 端口转发解析、终端网格/SGR/备用屏/宽字符/滚动区、GUI 键位映射、凭据存取往返）
+- `cargo test --workspace`：**45 项全绿**（known_hosts 匹配矩阵与通配符/否定、指纹向量、Digest… 端口转发解析、终端网格/SGR/备用屏/宽字符/滚动区、鼠标模式跟踪/词边界、GUI 键位映射、鼠标序列编码、凭据存取往返）
 - `cargo clippy --workspace --all-targets`：**0 警告**
 - 真实环境端到端：
   - GitHub（`git@github.com`）：公钥认证成功，`--host-key-policy strict` 正确拒绝未知主机，篡改 known_hosts 后报 `HOST KEY CHANGED` 并给出新旧指纹

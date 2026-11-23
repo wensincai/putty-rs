@@ -38,6 +38,14 @@ pub struct Modes {
     pub insert: bool,
     pub app_cursor_keys: bool,
     pub bracketed_paste: bool,
+    /// DECSET 1000: report button press/release (X10 encoding).
+    pub mouse_btn: bool,
+    /// DECSET 1002: report motion while a button is held.
+    pub mouse_btn_event: bool,
+    /// DECSET 1003: report all motion.
+    pub mouse_any: bool,
+    /// DECSET 1006: SGR encoding (`ESC [ < b ; x ; y M/m`).
+    pub mouse_sgr: bool,
 }
 
 struct SavedScreen {
@@ -85,7 +93,7 @@ impl Screen {
             bottom: rows - 1,
             tabs: default_tabs(cols),
             alt: None,
-            modes: Modes { autowrap: true, insert: false, app_cursor_keys: false, bracketed_paste: false },
+            modes: Modes { autowrap: true, insert: false, app_cursor_keys: false, bracketed_paste: false, mouse_btn: false, mouse_btn_event: false, mouse_any: false, mouse_sgr: false },
             title: String::new(),
             responses: Vec::new(),
             charset: [Charset::Ascii; 2],
@@ -132,6 +140,36 @@ impl Screen {
 
     pub fn cell(&self, x: usize, y: usize) -> Option<&Cell> {
         self.lines.get(y).and_then(|l| l.get(x))
+    }
+
+    /// Span (start..=end) of the word containing column `x` on row `y`.
+    /// Words are runs of non-blank cells; a wide char's continuation cell
+    /// (width 0) belongs to the word of its base cell.
+    pub fn word_span(&self, y: usize, x: usize) -> (usize, usize) {
+        let line = self.line(y);
+        let n = line.len();
+        if n == 0 {
+            return (0, 0);
+        }
+        let mut x = x.min(n - 1);
+        // clicking the right half of a wide char selects the wide char
+        while x > 0 && line[x].width == 0 {
+            x -= 1;
+        }
+        let blank = |i: usize| line[i].width == 0 || line[i].ch == ' ';
+        // a blank cell selects just itself
+        if blank(x) {
+            return (x, x);
+        }
+        let mut a = x;
+        while a > 0 && !blank(a - 1) {
+            a -= 1;
+        }
+        let mut b = x;
+        while b + 1 < n && !blank(b + 1) {
+            b += 1;
+        }
+        (a, b)
     }
 
     /// Bytes the terminal owes the application (device status reports).
@@ -429,7 +467,7 @@ impl Screen {
         self.alt = None;
         self.charset = [Charset::Ascii; 2];
         self.active_charset = 0;
-        self.modes = Modes { autowrap: true, insert: false, app_cursor_keys: false, bracketed_paste: false };
+        self.modes = Modes { autowrap: true, insert: false, app_cursor_keys: false, bracketed_paste: false, mouse_btn: false, mouse_btn_event: false, mouse_any: false, mouse_sgr: false };
         self.cursor = Cursor {
             row: 0,
             col: 0,
@@ -876,6 +914,10 @@ impl Screen {
                     }
                 }
                 2004 => self.modes.bracketed_paste = enable,
+                1000 => self.modes.mouse_btn = enable,
+                1002 => self.modes.mouse_btn_event = enable,
+                1003 => self.modes.mouse_any = enable,
+                1006 => self.modes.mouse_sgr = enable,
                 _ => {}
             }
         }
@@ -891,8 +933,30 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_and_newline() {
-        let mut s = Screen::new(20, 4, 100);
+    fn mouse_modes_track_decset() {
+        let mut s = Screen::new(10, 5, 100);
+        assert!(!s.modes().mouse_btn && !s.modes().mouse_sgr);
+        feed(&mut s, "\x1b[?1000h\x1b[?1006h\x1b[?1002h");
+        assert!(s.modes().mouse_btn && s.modes().mouse_sgr && s.modes().mouse_btn_event);
+        feed(&mut s, "\x1b[?1000l\x1b[?1006l\x1b[?1002l");
+        assert!(!s.modes().mouse_btn && !s.modes().mouse_sgr && !s.modes().mouse_btn_event);
+    }
+
+    #[test]
+    fn word_span_finds_runs() {
+        let mut s = Screen::new(20, 3, 10);
+        feed(&mut s, "foo bar  baz");
+        assert_eq!(s.word_span(0, 0), (0, 2));
+        assert_eq!(s.word_span(0, 1), (0, 2));
+        assert_eq!(s.word_span(0, 4), (4, 6));
+        assert_eq!(s.word_span(0, 5), (4, 6));
+        assert_eq!(s.word_span(0, 10), (9, 11));
+        // blank cell selects just itself
+        assert_eq!(s.word_span(0, 8), (8, 8));
+    }
+
+    #[test]
+    fn plain_text_and_newline() {        let mut s = Screen::new(20, 4, 100);
         feed(&mut s, "hello\r\nworld");
         assert_eq!(s.dump(), "hello\nworld\n\n");
         assert_eq!(s.cursor().row, 1);

@@ -39,15 +39,25 @@ enum UiEvent {
     Failed { tab: u64, message: String },
 }
 
+/// Selection shape: PuTTY's normal flow selection, or the rectangular
+/// (column) selection started with Alt/Ctrl+Alt drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelKind {
+    Stream,
+    Rect,
+}
+
 struct Session {
     screen: Screen,
     input: tokio::sync::mpsc::UnboundedSender<InputMsg>,
     connected: bool,
     error: Option<String>,
     scroll: usize,
-    selection: Option<((usize, usize), (usize, usize))>,
-    drag_anchor: Option<(usize, usize)>,
+    selection: Option<((usize, usize), (usize, usize), SelKind)>,
+    drag_anchor: Option<((usize, usize), SelKind)>,
     fingerprint: String,
+    /// Last mouse cell, for mouse-reporting motion edge detection (1003).
+    last_mouse: Option<(usize, usize)>,
     /// Target whose password came from the OS credential store, so a rejected
     /// secret can be dropped and the user asked for a fresh one.
     stored_pw_target: Option<String>,
@@ -224,10 +234,11 @@ impl App {
                 connected: false,
                 error: None,
                 scroll: 0,
-                selection: None,
-                drag_anchor: None,
-                fingerprint: String::new(),
-                stored_pw_target: self.stored_pw_target.take(),
+            selection: None,
+            drag_anchor: None,
+            fingerprint: String::new(),
+            last_mouse: None,
+            stored_pw_target: self.stored_pw_target.take(),
             }),
         });
         self.active_tab = Some(id);
@@ -465,7 +476,7 @@ fn clipboard_text() -> Option<String> {
 
 /// Copy the current selection (if any) to the clipboard.
 fn copy_selection(sess: &Session, ui: &egui::Ui) {
-    let Some(((x0, y0), (x1, y1))) = sess.selection else {
+    let Some(((x0, y0), (x1, y1), kind)) = sess.selection else {
         return;
     };
     let (ax, ay, bx, by) = if (y0, x0) <= (y1, x1) {
@@ -476,10 +487,19 @@ fn copy_selection(sess: &Session, ui: &egui::Ui) {
     let mut text = String::new();
     for y in ay..=by {
         let line = sess.screen.line(y);
+        // Stream selections span from the anchor to the end column across
+        // rows; rectangular selections clip every row to the same columns.
+        let (start, end) = match kind {
+            SelKind::Stream => (
+                if y == ay { ax } else { 0 },
+                if y == by { bx } else { line.len().saturating_sub(1) },
+            ),
+            SelKind::Rect => (ax, bx),
+        };
         let s: String = line
             .iter()
-            .skip(ax)
-            .take(bx.saturating_sub(ax) + 1)
+            .skip(start)
+            .take(end.saturating_sub(start) + 1)
             .filter(|c| c.width != 0)
             .map(|c| c.ch)
             .collect();
@@ -489,6 +509,40 @@ fn copy_selection(sess: &Session, ui: &egui::Ui) {
         text.push_str(s.trim_end());
     }
     ui.ctx().copy_text(text);
+}
+
+/// Send one mouse event to the remote application. `btn` follows the xterm
+/// convention (0/1/2 buttons, +4 shift/+8 alt/+16 ctrl applied here, +32 for
+/// motion, 64/65 wheel). Encodes SGR (1006) when enabled, X10 otherwise.
+fn mouse_report(
+    sess: &Session,
+    btn: u8,
+    (x, y): (usize, usize),
+    release: bool,
+    mods: egui::Modifiers,
+) {
+    let mut b = btn;
+    if mods.shift {
+        b += 4;
+    }
+    if mods.alt {
+        b += 8;
+    }
+    if mods.ctrl {
+        b += 16;
+    }
+    let seq = if sess.screen.modes().mouse_sgr {
+        let mut s = format!("\x1b[<{b};{};{}", x + 1, y + 1);
+        s.push(if release { 'm' } else { 'M' });
+        s.into_bytes()
+    } else {
+        let mut v = b"\x1b[M".to_vec();
+        v.push((b + 32).clamp(32, 223));
+        v.push((x as u32 + 33).clamp(33, 255) as u8);
+        v.push((y as u32 + 33).clamp(33, 255) as u8);
+        v
+    };
+    let _ = sess.input.send(InputMsg::Data(seq));
 }
 
 /// Map an egui key press to the byte sequence a terminal expects.
@@ -997,15 +1051,20 @@ fn draw_terminal(sess: &mut Session, font_size: f32, ui: &mut egui::Ui) {
         }
 
         // selection highlight
-        if let Some(((x0, y0), (x1, y1))) = sess.selection {
+        if let Some(((x0, y0), (x1, y1), kind)) = sess.selection {
             let (ax, ay, bx, by) = if (y0, x0) <= (y1, x1) {
                 (x0, y0, x1, y1)
             } else {
                 (x1, y1, x0, y0)
             };
             for y in ay..=by {
-                let start = if y == ay { ax } else { 0 };
-                let end = if y == by { bx } else { cols - 1 };
+                let (start, end) = match kind {
+                    SelKind::Stream => (
+                        if y == ay { ax } else { 0 },
+                        if y == by { bx } else { cols - 1 },
+                    ),
+                    SelKind::Rect => (ax, bx),
+                };
                 let r = egui::Rect::from_min_max(
                     egui::pos2(rect.left() + start as f32 * cw, rect.top() + y as f32 * ch),
                     egui::pos2(
@@ -1029,7 +1088,7 @@ fn draw_terminal(sess: &mut Session, font_size: f32, ui: &mut egui::Ui) {
         }
 
         // ---- input
-        if resp.clicked() {
+        if resp.clicked() || resp.secondary_clicked() || resp.middle_clicked() {
             resp.request_focus();
         }
         let focused = resp.has_focus();
@@ -1051,8 +1110,12 @@ fn draw_terminal(sess: &mut Session, font_size: f32, ui: &mut egui::Ui) {
                 );
             });
         }
-        let app_cursor = sess.screen.modes().app_cursor_keys;
-        let bracketed_paste = sess.screen.modes().bracketed_paste;
+        let modes = sess.screen.modes();
+        let app_cursor = modes.app_cursor_keys;
+        let bracketed_paste = modes.bracketed_paste;
+        // The application asked for mouse events (vim `mouse=a`, htop, mc, …).
+        // Shift bypasses it back to local selection, like PuTTY/xterm.
+        let mouse_reporting = modes.mouse_btn || modes.mouse_btn_event || modes.mouse_any;
         let cur_mods = ui.input(|i| i.modifiers);
         let events = ui.input(|i| i.events.clone());
         for ev in events {
@@ -1095,6 +1158,17 @@ fn draw_terminal(sess: &mut Session, font_size: f32, ui: &mut egui::Ui) {
                         }
                         continue;
                     }
+                    // Ctrl+C: copy the selection when there is one (Windows
+                    // Terminal convention); with no selection it still sends
+                    // ^C to the shell.
+                    if modifiers.ctrl && !modifiers.shift && key == egui::Key::C {
+                        if sess.selection.is_some() {
+                            copy_selection(sess, ui);
+                        } else {
+                            let _ = sess.input.send(InputMsg::Data(vec![0x03]));
+                        }
+                        continue;
+                    }
                     // Shift+PageUp/PageDown: local scrollback, like PuTTY.
                     if modifiers.shift && !modifiers.ctrl {
                         match key {
@@ -1129,34 +1203,132 @@ fn draw_terminal(sess: &mut Session, font_size: f32, ui: &mut egui::Ui) {
             }
         }
 
-        // ---- scrollback
+        // ---- mouse
+        let cell_at = |p: egui::Pos2| -> (usize, usize) {
+            let x = ((p.x - rect.left()) / cw).floor().max(0.0) as usize;
+            let y = ((p.y - rect.top()) / ch).floor().max(0.0) as usize;
+            (x.min(cols - 1), y.min(rows - 1))
+        };
+
+        if mouse_reporting && !cur_mods.shift {
+            // The remote application owns the mouse: forward raw events.
+            if resp.hovered() {
+                // wheel → buttons 64 (up) / 65 (down)
+                let delta = ui.input(|i| i.raw_scroll_delta.y);
+                if delta != 0.0 {
+                    if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
+                        let steps = ((delta.abs() / ch).round() as usize).clamp(1, 10);
+                        let b = if delta > 0.0 { 64u8 } else { 65u8 };
+                        let c = cell_at(p);
+                        for _ in 0..steps {
+                            mouse_report(sess, b, c, false, cur_mods);
+                        }
+                    }
+                }
+                // true press/release edges while the pointer is over the grid
+                for (btn, code) in [
+                    (egui::PointerButton::Primary, 0u8),
+                    (egui::PointerButton::Middle, 1u8),
+                    (egui::PointerButton::Secondary, 2u8),
+                ] {
+                    let (pos, pressed, released) = ui.input(|i| {
+                        (
+                            i.pointer.latest_pos(),
+                            i.pointer.button_pressed(btn),
+                            i.pointer.button_released(btn),
+                        )
+                    });
+                    if let Some(p) = pos {
+                        let c = cell_at(p);
+                        if pressed {
+                            mouse_report(sess, code, c, false, cur_mods);
+                        }
+                        if released {
+                            mouse_report(sess, code, c, true, cur_mods);
+                        }
+                    }
+                }
+            }
+            // motion: 1002 = while dragging, 1003 = all movement
+            if let Some(p) = resp.interact_pointer_pos() {
+                let c = cell_at(p);
+                let moved = sess.last_mouse != Some(c);
+                let dragging_motion = modes.mouse_btn_event && resp.dragged();
+                let free_motion = modes.mouse_any && (moved || resp.dragged());
+                if moved && (dragging_motion || free_motion) {
+                    let b = if resp.dragged() { 32u8 } else { 35u8 };
+                    mouse_report(sess, b, c, false, cur_mods);
+                }
+                if moved {
+                    sess.last_mouse = Some(c);
+                }
+            }
+        } else {
+            // ---- local selection, PuTTY-style
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let cell = cell_at(pos);
+                if resp.drag_started() {
+                    // Alt (or Ctrl+Alt) drag = rectangular selection, PuTTY-style
+                    let kind = if cur_mods.alt { SelKind::Rect } else { SelKind::Stream };
+                    sess.drag_anchor = Some((cell, kind));
+                    sess.selection = Some((cell, cell, kind));
+                } else if resp.dragged() {
+                    if let Some((a, kind)) = sess.drag_anchor {
+                        sess.selection = Some((a, cell, kind));
+                    }
+                }
+            }
+            if resp.drag_stopped() {
+                sess.drag_anchor = None;
+                // PuTTY (Windows) copies the selection as soon as it is made.
+                copy_selection(sess, ui);
+            }
+
+            // right-click pastes (PuTTY Windows default)
+            if resp.secondary_clicked() {
+                if let Some(text) = clipboard_text() {
+                    let _ =
+                        sess.input.send(InputMsg::Data(paste_bytes(&text, bracketed_paste)));
+                }
+            }
+            // middle-click / Shift+click extend the selection
+            if resp.middle_clicked() || (resp.clicked() && cur_mods.shift) {
+                if let (Some(((x0, y0), _, kind)), Some(pos)) =
+                    (sess.selection, resp.interact_pointer_pos())
+                {
+                    sess.selection = Some(((x0, y0), cell_at(pos), kind));
+                }
+            } else if resp.triple_clicked() {
+                // triple-click selects the whole row
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let (_, y) = cell_at(pos);
+                    sess.selection = Some(((0, y), (cols - 1, y), SelKind::Stream));
+                }
+            } else if resp.double_clicked() {
+                // double-click selects the word under the cursor
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let (x, y) = cell_at(pos);
+                    let (a, b) = sess.screen.word_span(y, x);
+                    sess.selection = Some(((a, y), (b, y), SelKind::Stream));
+                }
+            } else if resp.clicked() && !cur_mods.shift {
+                // plain click: start a fresh single-cell selection
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let cell = cell_at(pos);
+                    sess.drag_anchor = Some((cell, SelKind::Stream));
+                    sess.selection = Some((cell, cell, SelKind::Stream));
+                }
+            }
+        }
+
+        // ---- scrollback (local; skipped when the app consumes the wheel)
         if resp.hovered() {
             let delta = ui.input(|i| i.raw_scroll_delta.y);
-            if delta != 0.0 {
+            if delta != 0.0 && (!mouse_reporting || cur_mods.shift) {
                 let step = (delta / ch).round() as i64;
                 let max = sess.screen.scrollback_len() as i64;
                 sess.scroll = ((sess.scroll as i64 + step).clamp(0, max)) as usize;
             }
-        }
-
-        // ---- dragging selection
-        if let Some(pos) = resp.interact_pointer_pos() {
-            if resp.drag_started() || resp.clicked() {
-                let x = ((pos.x - rect.left()) / cw).floor().max(0.0) as usize;
-                let y = ((pos.y - rect.top()) / ch).floor().max(0.0) as usize;
-                let cell = (x.min(cols - 1), y.min(rows - 1));
-                sess.drag_anchor = Some(cell);
-                sess.selection = Some((cell, cell));
-            } else if resp.dragged() {
-                if let Some(a) = sess.drag_anchor {
-                    let x = ((pos.x - rect.left()) / cw).floor().max(0.0) as usize;
-                    let y = ((pos.y - rect.top()) / ch).floor().max(0.0) as usize;
-                    sess.selection = Some((a, (x.min(cols - 1), y.min(rows - 1))));
-                }
-            }
-        }
-        if resp.drag_stopped() {
-            sess.drag_anchor = None;
         }
 }
 
@@ -1228,6 +1400,49 @@ mod tests {
     fn app_cursor_mode_changes_arrows() {
         let mods = egui::Modifiers::default();
         assert_eq!(key_bytes(egui::Key::ArrowUp, mods, true).unwrap(), b"\x1bOA".to_vec());
+    }
+
+    #[test]
+    fn mouse_report_sgr_and_x10() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut sess = Session {
+            screen: Screen::new(80, 24, 100),
+            input: tx,
+            connected: false,
+            error: None,
+            scroll: 0,
+            selection: None,
+            drag_anchor: None,
+            fingerprint: String::new(),
+            last_mouse: None,
+            stored_pw_target: None,
+        };
+        // X10 fallback (no 1006): "ESC [ M" + byte(32+btn) + col + row
+        mouse_report(&sess, 0, (10, 5), false, egui::Modifiers::default());
+        match rx.try_recv().unwrap() {
+            InputMsg::Data(b) => assert_eq!(b, vec![0x1b, b'[', b'M', 32, 43, 38]),
+            _ => panic!("expected data"),
+        }
+        // SGR encoding after the app enables mode 1006
+        sess.screen.feed(b"\x1b[?1006h");
+        mouse_report(&sess, 0, (10, 5), false, egui::Modifiers::default());
+        match rx.try_recv().unwrap() {
+            InputMsg::Data(b) => assert_eq!(b, b"\x1b[<0;11;6M".to_vec()),
+            _ => panic!("expected data"),
+        }
+        // release with Ctrl: button code 0 + 16
+        let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+        mouse_report(&sess, 0, (0, 0), true, ctrl);
+        match rx.try_recv().unwrap() {
+            InputMsg::Data(b) => assert_eq!(b, b"\x1b[<16;1;1m".to_vec()),
+            _ => panic!("expected data"),
+        }
+        // wheel down = button 65
+        mouse_report(&sess, 65, (3, 3), false, egui::Modifiers::default());
+        match rx.try_recv().unwrap() {
+            InputMsg::Data(b) => assert_eq!(b, b"\x1b[<65;4;4M".to_vec()),
+            _ => panic!("expected data"),
+        }
     }
 
     #[test]
