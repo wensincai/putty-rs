@@ -108,18 +108,23 @@
 - [x] M0 文档与 workspace（4 crate，依赖锁定，tracing）
 - [x] M1 SSH 传输闭环：连接/代理、known_hosts + TOFU、SHA256/MD5 指纹、公钥/密码/agent、exec、退出码、-v 日志
 - [x] M2 交互式会话与终端：pty-req、window-change、raw 键盘、`pt-term`（网格/SGR/备用屏/滚动区/宽字符/DEC 图形/DSR 应答）
+- [x] M2.5 keyboard-interactive（RFC 4256）：认证候选序列接入，密码型提示自动应答
 - [x] M3 SFTP：ls/get/put/mkdir/rm、递归、断点续传、进度、256 KB 流式
 - [x] M4 端口转发：`-L`、`-D`（SOCKS5，含用户名密码子协商）；`-R` 明确报错（见差异表）
 - [x] M5 GUI：会话管理器、终端网格渲染、选择复制、明暗主题、`sessions.json`
-- [x] 质量门禁：`cargo test` 39 项全绿、`cargo clippy --workspace --all-targets` 0 警告、release 构建通过
-- [x] 端到端验证（GitHub / 本机 MSYS2 sshd / HTTP+SOCKS 隧道）
-- [ ] 后续：`-R` 远程转发、keyboard-interactive、终端 reflow、Telnet 后端
+- [x] M5.1 GUI 按键修复：egui 焦点锁（Tab/Esc/方向键直通）、IME 中文通路、Ctrl 特殊键全表、修饰方向键、Shift+Tab、Alt 前缀
+- [x] M5.2 凭据存储：Windows 凭据管理器（DPAPI、按 user@host:port 隔离）、拒绝自动清除、删会话同步删凭据
+- [x] M5.3 多标签页：并行会话、✕ 关闭钮、状态配色标题、远端 shell 退出自动关标签
+- [x] M5.4 鼠标/剪贴板全集：远端上报（1000/1002/1003 + SGR 1006、滚轮、修饰位）、矩形列选/双击选词/三击选行、Ctrl+C/V 语义、右键粘贴、bracketed-paste、Shift+PgUp/PgDn 滚动
+- [x] 质量门禁：`cargo test` 45 项全绿、`cargo clippy --workspace --all-targets` 0 警告、release 构建通过（隐藏控制台、静态 CRT、体积优化）
+- [x] 端到端验证（GitHub / 本机 MSYS2 sshd / HTTP+SOCKS 隧道 / 真实云服务器交互回归）
+- [ ] 后续：`-R` 远程转发、终端 reflow、F1-F12 带修饰键 + modifyOtherKeys、SFTP rename/chmod/stat、keyboard-interactive 多因素文本提示、Telnet 后端
 
 ## 11. 已知差异（相对 PuTTY 0.85）
 
 | 差异 | 说明 |
 |---|---|
-| **`-R` 远程转发未实现** | 传输层 crate 未向客户端暴露 `forwarded-tcpip` 入站通道。CLI 会给出明确错误并建议在对端使用 `-L`。这是本期唯一的功能缺口 |
+| **`-R` 远程转发未实现** | 传输层 crate 未向客户端暴露 `forwarded-tcpip` 入站通道。CLI 会给出明确错误并建议在对端使用 `-L`。这是当前唯一的功能级缺口 |
 | 无 Telnet/Rlogin/Serial/Raw 后端 | 架构预留，未实现 |
 | 无 SSH 服务端 | 客户端优先 |
 | 无 bidi | 阿拉伯/希伯来双向排版未实现 |
@@ -127,4 +132,6 @@
 | 无 Pageant 服务端 | 走系统 agent / OpenSSH agent 协议 |
 | 配置格式不兼容 PuTTY 注册表 | JSON；导入脚本为后续项 |
 | 终端不做 reflow | 改宽度按行截断/补空 |
-| keyboard-interactive 未实现 | 2FA/OTP 暂不可用 |
+| keyboard-interactive 仅支持密码型提示 | RFC 4256 循环已实现：非回显提示统一以密码应答；多因素 OTP 的附加文本提示暂不能交互输入 |
+| F1-F12 带修饰键未做扩展编码 | 普通功能键与 xterm modifyOtherKeys 组合编码未实现，README 已注明 |
+| 无 PuTTY 面板式详细配置树 | GUI 设置为精简表单（主机/认证/终端），未复刻 PuTTY 的分类配置对话框 |

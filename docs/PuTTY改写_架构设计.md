@@ -15,30 +15,33 @@ putty-rs/
 │   ├── config.rs       配置模型（Config/SessionProfile/默认值/合并优先级）
 │   ├── known_hosts.rs  OpenSSH known_hosts 解析、匹配、追加、指纹计算
 │   ├── auth.rs         认证策略与候选顺序（password/publickey/agent/keyboard-interactive）
-│   ├── agent.rs        ssh-agent 协议客户端（SSH_AUTH_SOCK / Pageant 管道）
 │   ├── proxy.rs        HTTP CONNECT / SOCKS5 拨号器
 │   ├── session.rs      SSH 会话生命周期（连接→握手→认证→通道），Seat 事件发射
 │   ├── exec.rs         单命令执行（stdout/stderr 分流、退出码）
 │   ├── shell.rs        交互式会话（pty-req、window-change、输入输出桥）
 │   ├── sftp.rs         SFTP 客户端语义（列出/传输/递归/续传/进度）
-│   └── forward.rs      -L / -R / -D 转发引擎
+│   ├── forward.rs      -L / -R / -D 转发引擎
+│   └── error.rs        PtError 统一错误模型
 ├── crates/pt-term      终端仿真器（零 I/O）
-│   ├── grid.rs         单元格、行、回看缓冲、备用屏
-│   ├── parser.rs       vte 解析器适配 → 语义动作
-│   ├── state.rs        光标、SGR、滚动区、制表位、模式标志
-│   ├── charset.rs      UTF-8 / Latin-1、宽字符宽度（unicode-width）
-│   └── screen.rs       对外 API（feed(bytes)、resize(cols,rows)、dump_text()、cell(x,y)）
+│   ├── cell.rs         单元格与 SGR 属性（Cell/Attrs/Color，宽字符 1/2/0 占位）
+│   └── screen.rs       网格、回看缓冲、备用屏、光标、Modes（DECSET 模式跟踪：
+│                       autowrap/insert/app-cursor/bracketed-paste 2004/
+│                       鼠标 1000/1002/1003/SGR 1006/焦点 1004）、
+│                       vte 解析适配、word_span 选词边界
 ├── crates/pt-cli       plink 风格命令行（pt）
-│   ├── 连接参数解析（clap）：user@host、-P、-i、-pw、-L/-R/-D、-batch、-v
-│   ├── exec 模式 / shell 模式（raw 键盘 + 终端渲染到 stdout）
-│   └── sftp 子命令：ls / get / put / mkdir / rm
-└── crates/pt-gui       egui 前端（M5）
-    ├── 会话管理器（列表、编辑、连接）
-    ├── 终端渲染（等宽字体网格、颜色主题、选中复制）
-    └── 设置（主题、字体、回看行数、默认认证）
+│   ├── main.rs         连接参数解析（clap）：user@host、-P、-i、-pw、-L/-D、-batch、-v、
+│   │                   --host-key-policy、--proxy、--force-pty
+│   │                   exec 模式 / shell 模式（raw 键盘 + 终端渲染到 stdout）
+│   └── sftp_cli.rs     sftp 子命令：ls / get / put / mkdir / rm（-r 递归、--resume 续传）
+└── crates/pt-gui       egui 前端
+    ├── main.rs         会话管理器（列表/编辑/连接）、多标签页、终端渲染、
+    │                   键盘映射 key_bytes（Ctrl 全表/修饰方向键/Alt 前缀）、
+    │                   剪贴板（Ctrl+C/V、右键粘贴、bracketed-paste）、
+    │                   鼠标（本地选择 + 远端上报 mouse_report）、IME 通路
+    └── creds.rs        Windows 凭据管理器封装（keyring/windows-native，DPAPI）
 ```
 
-依赖方向严格单向：`pt-gui → pt-cli?? 否`；`pt-gui → pt-core, pt-term`；`pt-cli → pt-core, pt-term`；`pt-core` 与 `pt-term` 互不依赖（由前端编排）。
+依赖方向严格单向：`pt-gui → pt-core, pt-term`；`pt-cli → pt-core, pt-term`；`pt-core` 与 `pt-term` 互不依赖（由前端编排）。agent 协议客户端内置于 `auth.rs`（russh 提供 agent 通路），未单独成文件。
 
 ## 3. 运行时模型
 
@@ -58,7 +61,8 @@ putty-rs/
 ```
 
 - **会话 = 一个 tokio 任务 + 一个句柄**。句柄提供 `send_input` / `resize` / `close` / `wait`，内部用 `mpsc` 投递命令，避免 UI 线程阻塞。
-- **事件用枚举**（`SeatEvent`）：`Output(Vec<u8>)`、`StateChanged`、`HostKeyPrompt`、`AuthPrompt`、`ExitStatus`、`Error`。前端消费事件，不反向调用协议层。
+- **多标签 = 多会话并行**：GUI 持有 `Vec<Tab>`（每个 Tab 一个 Session + 一份 `Screen`），事件经带 tab id 的 `UiEvent` 路由（Output/StateChanged/Closed 等）；远端 shell 退出 → `Closed` 事件 → 自动移除标签并聚焦最近剩余标签。
+- **事件用枚举**（`SeatEvent` / `UiEvent`）：`Output(Vec<u8>)`、`StateChanged`、`HostKeyPrompt`、`AuthPrompt`、`ExitStatus`、`Closed`、`Error`。前端消费事件，不反向调用协议层。
 - **终端模型由前端持有**（CLI 与 GUI 各一份），协议层只负责字节流转发——对应 PuTTY `Seat` 只发 `output` 的语义。
 
 ## 4. 关键设计决策
@@ -91,6 +95,7 @@ pub struct Attrs { fg: Color, bg: Color, bold: bool, italic: bool, underline: bo
 - 宽字符：`unicode-width` 给出 1/2/0；0 宽（组合符）附着到前一单元格，2 宽占两格（第二格 `width=0` 占位），擦除时按格清零，避免"半个汉字"。
 - 回看：`VecDeque<Row>` 上限可配（默认 2000），超出从头部弹出。
 - 备用屏：`tput smcup`/vim 使用，切换时保留主屏内容与光标。
+- **模式跟踪（Modes）**：DECSET/DECRST 写入 `Modes`，前端据此调整行为——`app_cursor_keys`（光标键 ESC-O 前缀）、`bracketed_paste`（粘贴包裹 `\e[200~…\e[201~`）、鼠标三级 `mouse_btn/mouse_btn_event/mouse_any`（1000/1002/1003）+ `mouse_sgr`（1006）决定是否上报及编码格式、焦点事件 1004。
 - **不实现**：bidi（阿拉伯/希伯来双向排版，原版 1,685 行）——记入已知差异；需要时再补。
 
 ### 4.4 行规程与本地回显
@@ -107,9 +112,9 @@ pub struct SessionProfile {
 }
 pub struct Config { pub sessions: Vec<SessionProfile>, pub defaults: GlobalPrefs }
 ```
-- 存储：`~/.pt-rs/sessions.json`（Windows 为 `%APPDATA%\pt-rs\`），JSON + 版本字段便于迁移。
+- 存储：`%APPDATA%\pt-rs\sessions.json`（POSIX 为 `~/.config/pt-rs/`），JSON + 版本字段便于迁移。
 - 合并顺序：CLI 显式参数 > 环境变量（`PT_HOST` 等）> 会话 > 内置默认。
-- 密码不入盘；支持 `PT_PASSWORD` 环境变量与交互提示（不回显）。
+- **密码不入 sessions.json**（明文 JSON）：CLI 只走内存/`PT_PASSWORD`/不回显提示；GUI 密码经 `pt-gui/creds.rs` 存入 **Windows 凭据管理器**（keyring windows-native 后端，DPAPI 加密、绑定当前用户），键为 `user@host:port` 实现会话间隔离。服务端拒绝已记忆密码 → 自动 `creds::delete` 并重新询问；删除会话 → 同步删除凭据。
 
 ### 4.6 端口转发
 
@@ -131,7 +136,7 @@ pub struct Config { pub sessions: Vec<SessionProfile>, pub defaults: GlobalPrefs
 | `ssh/connection2.c`, `sesschan.c` | russh channel API + `pt-core/shell.rs` | 通道与 PTY |
 | `ssh/portfwd.c` | `pt-core/forward.rs` | 端口转发 |
 | `ssh/sftp.c` (客户端) | `pt-core/sftp.rs` + russh-sftp | SFTP 客户端 |
-| `ssh/agentf.c` | `pt-core/agent.rs` | agent 认证 |
+| `ssh/agentf.c` | `pt-core/auth.rs`（agent 通路）+ russh | agent 认证 |
 | `terminal/terminal.c` | `pt-term/*` | 终端模型（解析改用 vte） |
 | `unix/pty.c` | `portable-pty` / `crossterm` | 本地 pty 与 raw 模式 |
 | `conf.h` + `settings.c` | `pt-core/config.rs` | 211 项 → 精选子集 + JSON |
