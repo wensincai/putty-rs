@@ -80,8 +80,6 @@ LangString SEC_PATH ${LANG_SIMPCHINESE} "将安装目录加入 PATH（推荐）"
 LangString SEC_PATH ${LANG_ENGLISH}     "Add install directory to PATH (recommended)"
 LangString SEC_DESC_PATH ${LANG_SIMPCHINESE} "允许在任意命令行窗口直接运行 pt 和 pt-gui"
 LangString SEC_DESC_PATH ${LANG_ENGLISH}     "Run pt and pt-gui from any command prompt"
-LangString MSG_NO_EXE ${LANG_SIMPCHINESE} "未找到 release 程序，请先运行 cargo build --release。"
-LangString MSG_NO_EXE ${LANG_ENGLISH}     "Release binaries not found. Run cargo build --release first."
 
 ; ---------------------------------------------------------------------------
 ; Main section (required)
@@ -91,11 +89,9 @@ Section "$(SEC_MAIN)" SecMain
 
   SetOutPath "$INSTDIR"
 
-  ; Fail early with a clear message if the caller forgot to build release.
-  IfFileExists "..\target\release\pt.exe" +3
-    MessageBox MB_ICONSTOP "$(MSG_NO_EXE)"
-    Abort
-
+  ; The File instructions below are resolved at compile time: makensis fails
+  ; with "no files found" if release binaries are missing. No runtime check
+  ; is needed (and a relative source path would not exist on the target PC).
   File "..\target\release\pt.exe"
   File "..\target\release\pt-gui.exe"
   File "..\LICENSE"
