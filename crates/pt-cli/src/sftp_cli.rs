@@ -3,8 +3,8 @@
 //! Usage:
 //! ```text
 //! pt sftp ls   user@host:/path
-//! pt sftp get  user@host:/path [local] [-r] [--resume]
-//! pt sftp put  local user@host:/path [-r] [--resume]
+//! pt sftp get  user@host:/path [local] [-r] [--resume] [--atomic]
+//! pt sftp put  local user@host:/path [-r] [--resume] [--atomic]
 //! pt sftp mkdir user@host:/path
 //! pt sftp rm   user@host:/path [-r]
 //! ```
@@ -61,6 +61,9 @@ enum Cmd {
         recursive: bool,
         #[arg(long)]
         resume: bool,
+        /// Write to a sibling .part file and rename only after full sync
+        #[arg(long)]
+        atomic: bool,
     },
     /// Upload a file or directory
     Put {
@@ -70,6 +73,9 @@ enum Cmd {
         recursive: bool,
         #[arg(long)]
         resume: bool,
+        /// Write to a sibling .part file and rename only after full sync
+        #[arg(long)]
+        atomic: bool,
     },
     /// Create a remote directory (mkdir -p)
     Mkdir { spec: String },
@@ -154,6 +160,21 @@ fn execute(cli: &SftpCli) -> Result<()> {
         .or_else(|| std::env::var("PT_PASSWORD").ok().filter(|p| !p.is_empty()));
     let mut opts = ConnectOptions::new(profile.clone());
     opts.host_key_policy = policy;
+    if policy == HostKeyPolicy::AcceptNew && std::io::stdin().is_terminal() {
+        opts.host_key_prompt = Some(Arc::new(|req| {
+            eprintln!(
+                "The authenticity of host '{}' can't be established.\n\
+                 {} key fingerprint is {}.",
+                req.host, req.key_type, req.fingerprint
+            );
+            eprint!("Are you sure you want to continue connecting (yes/no)? ");
+            let mut answer = String::new();
+            if std::io::stdin().read_line(&mut answer).is_err() {
+                return false;
+            }
+            matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y")
+        }));
+    }
     opts.password = password;
     opts.password_prompt = Some(Arc::new({
         let user = profile.user.clone();
@@ -179,7 +200,7 @@ fn execute(cli: &SftpCli) -> Result<()> {
         let sftp = SftpClient::open(&mut connected.handle).await?;
         match &cli.cmd {
             Cmd::Ls { .. } => cmd_ls(&sftp, &remote_path).await,
-            Cmd::Get { local, recursive, resume, .. } => {
+            Cmd::Get { local, recursive, resume, atomic, .. } => {
                 let local = local.clone().unwrap_or_else(|| {
                     PathBuf::from(
                         Path::new(&remote_path)
@@ -189,11 +210,11 @@ fn execute(cli: &SftpCli) -> Result<()> {
                     )
                 });
                 let mut p = Progress::new();
-                get_path(&sftp, &remote_path, &local, *recursive, *resume, &mut p).await
+                get_path(&sftp, &remote_path, &local, *recursive, *resume, *atomic, &mut p).await
             }
-            Cmd::Put { local, recursive, resume, .. } => {
+            Cmd::Put { local, recursive, resume, atomic, .. } => {
                 let mut p = Progress::new();
-                put_path(&sftp, local, &remote_path, *recursive, *resume, &mut p).await
+                put_path(&sftp, local, &remote_path, *recursive, *resume, *atomic, &mut p).await
             }
             Cmd::Mkdir { .. } => {
                 sftp.mkdir_all(&remote_path).await?;
@@ -255,6 +276,7 @@ async fn get_path(
     local: &Path,
     recursive: bool,
     resume: bool,
+    atomic: bool,
     p: &mut Progress,
 ) -> Result<()> {
     if sftp.is_dir(remote).await {
@@ -267,13 +289,15 @@ async fn get_path(
         for e in sftp.list(remote).await? {
             let r = format!("{}/{}", remote.trim_end_matches('/'), e.name);
             let l = local.join(&e.name);
-            Box::pin(get_path(sftp, &r, &l, true, resume, p)).await?;
+            Box::pin(get_path(sftp, &r, &l, true, resume, atomic, p)).await?;
         }
         return Ok(());
     }
-    let n = sftp
-        .get(remote, local, resume, |d, t| p.update(d, t))
-        .await?;
+    let n = if atomic {
+        sftp.get_atomic(remote, local, |d, t| p.update(d, t)).await?
+    } else {
+        sftp.get(remote, local, resume, |d, t| p.update(d, t)).await?
+    };
     eprintln!("{} <- {remote} ({n} bytes)", local.display());
     Ok(())
 }
@@ -284,6 +308,7 @@ async fn put_path(
     remote: &str,
     recursive: bool,
     resume: bool,
+    atomic: bool,
     p: &mut Progress,
 ) -> Result<()> {
     let meta = std::fs::metadata(local)?;
@@ -301,13 +326,15 @@ async fn put_path(
             let name = name.to_string_lossy();
             let r = format!("{}/{}", remote.trim_end_matches('/'), name);
             let l = entry.path();
-            Box::pin(put_path(sftp, &l, &r, true, resume, p)).await?;
+            Box::pin(put_path(sftp, &l, &r, true, resume, atomic, p)).await?;
         }
         return Ok(());
     }
-    let n = sftp
-        .put(local, remote, resume, |d, t| p.update(d, t))
-        .await?;
+    let n = if atomic {
+        sftp.put_atomic(local, remote, |d, t| p.update(d, t)).await?
+    } else {
+        sftp.put(local, remote, resume, |d, t| p.update(d, t)).await?
+    };
     eprintln!("{} -> {remote} ({n} bytes)", local.display());
     Ok(())
 }

@@ -9,16 +9,21 @@
 | 能力 | 状态 | 对应原版模块 |
 |---|---|---|
 | SSH-2 传输、密钥交换、加密 | ✅ 通过 `russh`（curve25519/aes-gcm/chacha20-poly1305…） | `ssh/transport2.c` `ssh/kex2-client.c` `ssh/bpp2.c` |
-| 主机密钥校验（known_hosts + TOFU）、SHA256/MD5 指纹 | ✅ 自研 `pt-core/known_hosts.rs` | `ssh/…` + `windows/…` host key 对话框 |
+| 主机密钥校验（known_hosts + TOFU）、SHA256/MD5 指纹 | ✅ 自研 `pt-core/known_hosts.rs`；首连指纹在 GUI 弹窗 / CLI 交互确认后才写入 | `ssh/…` + `windows/…` host key 对话框 |
 | 认证：公钥 / 密码 / ssh-agent / keyboard-interactive | ✅ | `ssh/userauth2-client.c` `ssh/agentf.c` |
 | 单命令执行（退出码透传，stdout/stderr 分离） | ✅ | `unix/plink.c` |
 | 交互式会话（PTY、窗口尺寸、raw 键盘） | ✅ | `ssh/sesschan.c` `unix/pty.c` |
 | 终端仿真（VT100/xterm 子集、256 色/真彩、备用屏、滚动区、宽字符） | ✅ 自研 `pt-term` | `terminal/terminal.c`（8,185 行） |
+| Shell 集成（OSC 133 A/B/C/D + OSC 7/9;9 CWD、prompt token 隔离、1004 焦点上报） | ✅ 自研 `pt-term/shell_integration.rs` | 原版无对应能力 |
+| 命令历史 + 灰字内联建议（脱敏：不记录密码、含密钥命令、粘贴与备用屏内容） | ✅ 自研 `pt-core/cmdhistory.rs`，保存到 `command_history.json` | 原版无对应能力 |
 | SFTP：ls/get/put/mkdir/rm，递归、续传、进度 | ✅ | `ssh/sftp.c` |
+| SFTP 原子传输（`.part` + 续传前缀校验 + 原子改名，`pt sftp get/put --atomic`） | ✅ 自研 `pt-core/sftp.rs` | 原版无对应能力 |
 | 端口转发 `-L` / `-D`（SOCKS5） | ✅ | `ssh/portfwd.c` |
 | 端口转发 `-R` | ⚠️ 见「已知差异」 | `ssh/portfwd.c` |
 | 代理（HTTP CONNECT / SOCKS5） | ✅ | `proxy/` |
 | GUI（egui）：终端渲染、会话管理、主题、多标签 | ✅ | `unix/window.c` `windows/window.c` |
+| 内置 192 套 Xresources 配色（MIT），GUI 顶栏切换 | ✅ `assets/schemes/` | 原版无对应能力 |
+| 可配保活 `ServerAliveInterval`/`ServerAliveCountMax`（全局 + 按主机覆盖） | ✅ `-o`/`--keepalive-*`、会话表单 | `ssh/…` keepalive |
 | 鼠标：选择复制（松开即复制）、右键粘贴、双击选词、三击选行、Shift/中键扩展、Alt 拖拽列选、Ctrl+C 语义 | ✅ | `windows/window.c` |
 | 鼠标上报远端（xterm 1000/1002/1003 + SGR 1006）：vim/htop/mc 里鼠标可用 | ✅ 自研 `pt-term` 模式跟踪 | `terminal/ldisc.c` `windows/window.c` |
 | Telnet / Serial / Rlogin / Raw 后端 | ❌ 未实现 | `telnet.c` `unix/serial.c` 等 |
@@ -35,14 +40,17 @@ crates/
     proxy.rs      HTTP CONNECT / SOCKS5 拨号
     exec.rs       单命令执行
     shell.rs      PTY 会话与输入泵
-    sftp.rs       SFTP 语义（递归/续传/进度）
+    sftp.rs       SFTP 语义（递归/续传/原子提交/进度）
     forward.rs    -L / -D / -R
     config.rs     会话配置（JSON）
+    cmdhistory.rs 命令历史与灰字建议（脱敏规则）
   pt-term/   终端模型（零 I/O）
     screen.rs     网格、光标、滚动区、备用屏、VT 解析适配（vte）
     cell.rs       单元格与 SGR 属性
+    shell_integration.rs  OSC 133 / OSC 7 / OSC 9;9 事件
   pt-cli/    `pt`：plink 风格命令行 + `pt sftp` 子命令
-  pt-gui/    `pt-gui`：egui 前端（会话列表、终端网格、选择复制）
+  pt-gui/    `pt-gui`：egui 前端（会话列表、终端网格、选择复制、配色、主机密钥确认）
+assets/schemes/  192 套 MIT Xresources 配色 + LICENSE
 ```
 
 依赖方向单向：`pt-cli`/`pt-gui` → `pt-core` + `pt-term`；`pt-core` 与 `pt-term` 互不依赖。
@@ -59,8 +67,19 @@ crates/
 
 ```powershell
 cargo build --release     # target/release/pt.exe 与 pt-gui.exe
-cargo test                # 39 个单元测试
+cargo test                # 62 个单元测试
 ```
+
+### Windows 安装包
+
+仓库内附带 NSIS 3.x 安装包脚本，可生成单文件安装程序：
+
+```powershell
+& "C:\Program Files (x86)\NSIS\makensis.exe" "installer\putty-rs.nsi"
+# 产物：installer/output/putty-rs-0.1.0-x64-setup.exe
+```
+
+安装包已随仓库一并提交，可直接下载 `installer/output/putty-rs-0.1.0-x64-setup.exe` 使用；构建方法、组件说明与卸载行为见 [`installer/README.md`](installer/README.md)。
 
 ## 使用
 
@@ -77,9 +96,13 @@ pt -i C:\Users\me\.ssh\id_ed25519 user@host
 pt --proxy socks5://127.0.0.1:1080 user@host
 pt --proxy http://user:pass@proxy:3128 user@host
 
-# 主机密钥策略
+# 主机密钥策略（首次连接在 TTY 上会打印指纹并确认）
 pt --host-key-policy strict user@host      # 只信任 known_hosts 中已有的
 pt -o UserKnownHostsFile=C:\tmp\kh user@host
+
+# 保活（等价 ServerAliveInterval / ServerAliveCountMax）
+pt --keepalive-secs 60 --keepalive-max 3 user@host
+pt --no-keepalive user@host
 
 # 端口转发
 pt -N -L 8080:db.internal:5432 user@host   # 本地转发
@@ -88,7 +111,7 @@ pt -N -D 1080 user@host                    # SOCKS5 动态转发
 # SFTP
 pt sftp ls   user@host:/var/log
 pt sftp get  user@host:/var/log/syslog .\syslog --resume
-pt sftp put  .\build.zip user@host:/tmp/ -r
+pt sftp put  .\build.zip user@host:/tmp/ -r --atomic   # 写 .part 后原子改名
 pt sftp mkdir user@host:/tmp/releases
 pt sftp rm   user@host:/tmp/releases -r
 
@@ -98,11 +121,13 @@ pt-gui
 
 认证顺序默认 `publickey,agent,password,keyboard-interactive`（keyboard-interactive 的密码型提示同样走密码回调），可用 `-o PreferredAuthentications=password` 调整；密码优先取 `$PT_PASSWORD`，否则交互提示（不回显）。
 
-配置与会话保存在 `%APPDATA%\pt-rs\sessions.json`（Windows）或 `~/.config/pt-rs/sessions.json`。GUI 的密码**不写入 sessions.json**（该文件为明文 JSON），而是按需存入 **Windows 凭据管理器**（DPAPI 加密、绑定当前用户）：会话表单里输入密码后 "Save & connect"、或在连接时密码框勾选 "Remember password" 即记忆，之后点 ▶ 直接免密连接；若服务端拒绝已记忆的密码会自动清除并重新询问。删除会话时同步删除其凭据。CLI 的密码仍只在内存/环境变量。
+命令历史需要 shell 发出 OSC 133 提示符标记（iTerm2/bash-preexec 等的标准做法；可用 `ESC ] 133 ; A/B/C/D BEL`）。标记可附带本会话 token（`ESC ] 133 ; B ; motty=<token> BEL`），配置后其它程序的伪造标记会被忽略。GUI 在提示符后显示灰字建议，按 **Right** 或 **End** 接受。密码提示、含凭据的命令、粘贴内容和备用屏输出都不会被记录。
+
+配置与会话保存在 `%APPDATA%\pt-rs\sessions.json`（Windows）或 `~/.config/pt-rs/sessions.json`；命令历史保存在同目录的 `command_history.json`。GUI 顶栏可选择 192 套内置配色（默认 PuTTY 16 色）。GUI 的密码**不写入 sessions.json**（该文件为明文 JSON），而是按需存入 **Windows 凭据管理器**（DPAPI 加密、绑定当前用户）：会话表单里输入密码后 "Save & connect"、或在连接时密码框勾选 "Remember password" 即记忆，之后点 ▶ 直接免密连接；若服务端拒绝已记忆的密码会自动清除并重新询问。删除会话时同步删除其凭据。CLI 的密码仍只在内存/环境变量。
 
 ## 验证
 
-- `cargo test --workspace`：**45 项全绿**（known_hosts 匹配矩阵与通配符/否定、指纹向量、Digest… 端口转发解析、终端网格/SGR/备用屏/宽字符/滚动区、鼠标模式跟踪/词边界、GUI 键位映射、鼠标序列编码、凭据存取往返）
+- `cargo test --workspace`：**62 项全绿**（known_hosts 匹配矩阵与通配符/否定、指纹向量、端口转发解析、终端网格/SGR/备用屏/宽字符/滚动区、Shell 集成 OSC 序列与 token 隔离、命令历史脱敏与建议、SFTP 原子路径与续传前缀、鼠标模式跟踪/词边界、GUI 键位映射、配色解析、凭据存取往返）
 - `cargo clippy --workspace --all-targets`：**0 警告**
 - 真实环境端到端：
   - GitHub（`git@github.com`）：公钥认证成功，`--host-key-policy strict` 正确拒绝未知主机，篡改 known_hosts 后报 `HOST KEY CHANGED` 并给出新旧指纹
@@ -129,3 +154,5 @@ pt-gui
 ## 许可证
 
 MIT，见 [`LICENSE`](LICENSE)。本项目为 PuTTY 的独立改写，不是 fork，也不包含 PuTTY 源码；原版版权归 **Simon Tatham** 及贡献者所有，其原始许可声明完整保留在 [`LICENSE-PUTTY`](LICENSE-PUTTY) 中。
+
+新增功能的设计参考了 [Motty](https://github.com/t8y2/motty)（Apache-2.0，Copyright 2026 Motty contributors）的 OSC 133/CWD 处理、命令历史脱敏规则与 SFTP 原子提交流程；代码为独立 Rust 实现，未复制其源码。`assets/schemes/` 下的 192 套配色来自 iTerm2-Color-Schemes 与 Tabby（MIT），完整版权与许可见 [`assets/schemes/LICENSE`](assets/schemes/LICENSE)。

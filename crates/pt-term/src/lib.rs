@@ -9,6 +9,8 @@
 
 pub mod cell;
 pub mod screen;
+pub mod shell_integration;
 
 pub use cell::{blank_row, Attrs, Cell, Color};
 pub use screen::{Cursor, Modes, Screen};
+pub use shell_integration::{Cwd, ShellEvent};

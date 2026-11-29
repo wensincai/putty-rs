@@ -4,14 +4,20 @@
 //! (`ssh/sftpserver.c`). We only need the client side; the wire protocol is
 //! handled by `russh-sftp`, and this module adds the behaviours users care
 //! about: recursion, resumable transfers, progress reporting and `mkdir -p`.
+//!
+//! The atomic transfer path follows Motty's `internal/sftpclient` design
+//! (Apache-2.0, Copyright 2026 Motty contributors): write a sibling `.part`
+//! file, validate the resume prefix, sync, then rename over the target. This
+//! is an independent Rust implementation.
 
 use crate::error::{PtError, Result};
 use crate::session::ClientHandler;
 use russh::client::Handle;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
+use sha2::{Digest, Sha256};
 use std::io::SeekFrom;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 const CHUNK: usize = 256 * 1024;
@@ -288,12 +294,181 @@ impl SftpClient {
             .map_err(|e| PtError::Sftp(format!("rmdir {path}: {e}")))
     }
 
+    /// Upload through a sibling partial file and rename it into place.
+    ///
+    /// The final target is never written to or truncated: a failed transfer
+    /// leaves the old file intact and keeps the partial for a later resume.
+    /// Before resuming, the local prefix is compared with the remote partial
+    /// so a stale or foreign partial cannot corrupt the target.
+    pub async fn put_atomic<F>(&self, local: &Path, remote: &str, mut progress: F) -> Result<u64>
+    where
+        F: FnMut(u64, u64),
+    {
+        let partial = remote_partial_path(remote, local);
+        let total = std::fs::metadata(local)?.len();
+        let mut lf = tokio::fs::File::open(local).await?;
+        let mut resume_at = 0u64;
+
+        if let Ok(remote_len) = self.size(&partial).await {
+            let existing = remote_len.min(total);
+            if existing > 0 {
+                let head_len = existing.min(CHUNK as u64) as usize;
+                lf.seek(SeekFrom::Start(0)).await?;
+                let mut head = vec![0u8; head_len];
+                lf.read_exact(&mut head).await?;
+                let mut pf = self.s.open(&partial).await.map_err(|e| {
+                    PtError::Sftp(format!("open partial {partial}: {e}"))
+                })?;
+                let mut remote_head = vec![0u8; head_len];
+                pf.read_exact(&mut remote_head).await.map_err(|e| {
+                    PtError::Sftp(format!("read partial {partial}: {e}"))
+                })?;
+                if prefix_matches(&remote_head, &head) {
+                    resume_at = existing;
+                } else {
+                    // Stale partial: restart from scratch, never trust it.
+                    let _ = self.s.open_with_flags(&partial, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE).await;
+                }
+            }
+        }
+
+        lf.seek(SeekFrom::Start(resume_at)).await?;
+        let mut rf = self
+            .s
+            .open_with_flags(&partial, OpenFlags::WRITE | OpenFlags::CREATE)
+            .await
+            .map_err(|e| PtError::Sftp(format!("open partial {partial}: {e}")))?;
+        if resume_at > 0 {
+            rf.seek(SeekFrom::Start(resume_at)).await.map_err(|e| {
+                PtError::Sftp(format!("seek partial: {e}"))
+            })?;
+        }
+        let mut buf = vec![0u8; CHUNK];
+        let mut done = resume_at;
+        progress(done, total);
+        loop {
+            let n = lf.read(&mut buf).await?;
+            if n == 0 { break; }
+            rf.write_all(&buf[..n]).await.map_err(|e| PtError::Sftp(format!("write partial: {e}")))?;
+            done += n as u64;
+            progress(done, total);
+        }
+        rf.flush().await.map_err(|e| PtError::Sftp(format!("flush partial: {e}")))?;
+        drop(rf);
+        if self.size(&partial).await.unwrap_or(0) != total {
+            return Err(PtError::Sftp(format!("partial size mismatch for {partial}")));
+        }
+        match self.rename(&partial, remote).await {
+            Ok(()) => {}
+            Err(_) => {
+                // Some servers refuse rename-over-existing. Removing first is
+                // less atomic, but only happens after a fully synced partial.
+                let _ = self.s.remove_file(remote).await;
+                self.rename(&partial, remote).await?;
+            }
+        }
+        Ok(done)
+    }
+
+    /// Download through a hidden sibling partial file, then rename locally.
+    pub async fn get_atomic<F>(&self, remote: &str, local: &Path, mut progress: F) -> Result<u64>
+    where
+        F: FnMut(u64, u64),
+    {
+        let partial = local_partial_path(local);
+        let total = self.size(remote).await?;
+        if let Some(parent) = local.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+        let mut resume_at = 0u64;
+        if let Ok(meta) = tokio::fs::metadata(&partial).await {
+            let existing = meta.len().min(total);
+            if existing > 0 {
+                let head_len = existing.min(CHUNK as u64) as usize;
+                let mut rf = self.s.open(remote).await.map_err(|e| {
+                    PtError::Sftp(format!("open remote {remote}: {e}"))
+                })?;
+                let mut remote_head = vec![0u8; head_len];
+                rf.read_exact(&mut remote_head).await.map_err(|e| {
+                    PtError::Sftp(format!("read remote prefix: {e}"))
+                })?;
+                let mut pf = tokio::fs::File::open(&partial).await?;
+                let mut local_head = vec![0u8; head_len];
+                pf.read_exact(&mut local_head).await?;
+                if prefix_matches(&local_head, &remote_head) {
+                    resume_at = existing;
+                } else {
+                    tokio::fs::File::create(&partial).await?;
+                }
+            }
+        }
+
+        let mut rf = self.s.open(remote).await.map_err(|e| {
+            PtError::Sftp(format!("open remote {remote}: {e}"))
+        })?;
+        if resume_at > 0 {
+            rf.seek(SeekFrom::Start(resume_at)).await.map_err(|e| {
+                PtError::Sftp(format!("seek remote: {e}"))
+            })?;
+        }
+        let mut lf = if resume_at > 0 {
+            tokio::fs::OpenOptions::new().append(true).open(&partial).await?
+        } else {
+            tokio::fs::File::create(&partial).await?
+        };
+        let mut buf = vec![0u8; CHUNK];
+        let mut done = resume_at;
+        progress(done, total);
+        loop {
+            let n = rf.read(&mut buf).await.map_err(|e| PtError::Sftp(format!("read remote: {e}")))?;
+            if n == 0 { break; }
+            lf.write_all(&buf[..n]).await?;
+            done += n as u64;
+            progress(done, total);
+        }
+        lf.flush().await?;
+        drop(lf);
+        if tokio::fs::metadata(&partial).await?.len() != total {
+            return Err(PtError::Sftp(format!("partial size mismatch for {}", partial.display())));
+        }
+        // Windows rename cannot replace an existing file.
+        if local.exists() {
+            tokio::fs::remove_file(local).await?;
+        }
+        tokio::fs::rename(&partial, local).await?;
+        Ok(done)
+    }
+
     pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
         self.s
             .rename(from, to)
             .await
             .map_err(|e| PtError::Sftp(format!("rename {from} -> {to}: {e}")))
     }
+}
+
+/// Sibling partial path for an atomic upload, keyed by the local source so
+/// two concurrent uploads to the same target cannot reuse each other's data.
+pub fn remote_partial_path(remote: &str, local: &Path) -> String {
+    let digest = Sha256::digest(local.as_os_str().as_encoded_bytes());
+    let tag: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("{remote}.pt-rs.{tag}.part")
+}
+
+/// Hidden sibling partial path for an atomic download.
+pub fn local_partial_path(local: &Path) -> PathBuf {
+    let name = local
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".into());
+    local.with_file_name(format!(".{name}.pt-rs.part"))
+}
+
+/// True when `prefix` is exactly the start of `full`.
+pub fn prefix_matches(prefix: &[u8], full: &[u8]) -> bool {
+    prefix.len() <= full.len() && prefix == &full[..prefix.len()]
 }
 
 /// Split `user@host:/path` into (host-spec, remote path).
@@ -317,6 +492,25 @@ mod tests {
             ("alice@example.com", "/var/log")
         );
         assert!(split_remote_spec("example.com").is_err());
+    }
+
+    #[test]
+    fn partial_paths_are_siblings_and_source_scoped() {
+        let a = remote_partial_path("/tmp/x.bin", Path::new("C:\\src\\a.bin"));
+        let b = remote_partial_path("/tmp/x.bin", Path::new("C:\\src\\b.bin"));
+        assert!(a.starts_with("/tmp/x.bin.pt-rs."));
+        assert!(a.ends_with(".part"));
+        assert_ne!(a, b);
+        let local = local_partial_path(Path::new("/data/x.bin"));
+        assert_eq!(local, PathBuf::from("/data/.x.bin.pt-rs.part"));
+    }
+
+    #[test]
+    fn resume_prefix_validation() {
+        assert!(prefix_matches(b"abc", b"abcdef"));
+        assert!(prefix_matches(b"", b"anything"));
+        assert!(!prefix_matches(b"abd", b"abcdef"));
+        assert!(!prefix_matches(b"abcdefg", b"abcdef"));
     }
 
     #[test]

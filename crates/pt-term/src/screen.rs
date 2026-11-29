@@ -7,6 +7,7 @@
 //! grid. Keeping the model free of I/O makes it testable with byte strings.
 
 use crate::cell::{blank_row, Attrs, Cell, Color};
+use crate::shell_integration::{parse_osc7, parse_windows_cwd, Cwd, ShellEvent};
 use std::collections::VecDeque;
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
@@ -46,6 +47,8 @@ pub struct Modes {
     pub mouse_any: bool,
     /// DECSET 1006: SGR encoding (`ESC [ < b ; x ; y M/m`).
     pub mouse_sgr: bool,
+    /// DECSET 1004: report focus in/out to the application.
+    pub focus: bool,
 }
 
 struct SavedScreen {
@@ -75,6 +78,14 @@ pub struct Screen {
     active_charset: usize,
     parser: vte::Parser,
     bell: bool,
+    /// Per-session shell-integration token. Non-empty means OSC 133 markers
+    /// without `motty=<token>` are ignored (they may come from a program).
+    shell_token: String,
+    shell_events: Vec<ShellEvent>,
+    cwd: Option<Cwd>,
+    prompt_ready_owned: bool,
+    prompt_drawing: bool,
+    command_running: bool,
 }
 
 impl Screen {
@@ -93,13 +104,19 @@ impl Screen {
             bottom: rows - 1,
             tabs: default_tabs(cols),
             alt: None,
-            modes: Modes { autowrap: true, insert: false, app_cursor_keys: false, bracketed_paste: false, mouse_btn: false, mouse_btn_event: false, mouse_any: false, mouse_sgr: false },
+            modes: Modes { autowrap: true, insert: false, app_cursor_keys: false, bracketed_paste: false, mouse_btn: false, mouse_btn_event: false, mouse_any: false, mouse_sgr: false, focus: false },
             title: String::new(),
             responses: Vec::new(),
             charset: [Charset::Ascii; 2],
             active_charset: 0,
             parser: vte::Parser::new(),
             bell: false,
+            shell_token: String::new(),
+            shell_events: Vec::new(),
+            cwd: None,
+            prompt_ready_owned: false,
+            prompt_drawing: false,
+            command_running: false,
         };
         s.clear_all();
         s
@@ -179,6 +196,95 @@ impl Screen {
 
     pub fn take_bell(&mut self) -> bool {
         std::mem::take(&mut self.bell)
+    }
+
+    /// Configure the token that shell-integration markers must carry to be
+    /// trusted. Changing it invalidates any previously reported directory.
+    /// Compatible with Motty's `OSC 133;<marker>;motty=<token>` shell snippets.
+    pub fn set_shell_token(&mut self, token: impl Into<String>) {
+        let token = token.into();
+        if token != self.shell_token {
+            self.cwd = None;
+            self.shell_events.clear();
+            self.prompt_ready_owned = false;
+            self.prompt_drawing = false;
+            self.command_running = false;
+            self.shell_token = token;
+        }
+    }
+
+    pub fn shell_token(&self) -> &str {
+        &self.shell_token
+    }
+
+    /// Events emitted since the last call.
+    pub fn take_shell_events(&mut self) -> Vec<ShellEvent> {
+        std::mem::take(&mut self.shell_events)
+    }
+
+    pub fn working_directory(&self) -> Option<&Cwd> {
+        self.cwd.as_ref()
+    }
+
+    /// True when an owned prompt is idle and no command is running.
+    pub fn at_prompt(&self) -> bool {
+        self.prompt_ready_owned && !self.command_running && self.alt.is_none()
+    }
+
+    /// Plain text of one viewport row, skipping wide-char continuation cells.
+    pub fn line_text(&self, y: usize) -> String {
+        self.lines.get(y).map(|line| {
+            line.iter().filter(|c| c.width != 0).map(|c| c.ch).collect()
+        }).unwrap_or_default()
+    }
+
+    fn emit_shell_event(&mut self, event: ShellEvent) {
+        // Bound the queue: a host spamming OSC 133 must not grow it forever.
+        if self.shell_events.len() >= 128 {
+            self.shell_events.remove(0);
+        }
+        self.shell_events.push(event);
+    }
+
+    fn handle_osc133(&mut self, text: &str) {
+        // With no token configured we accept standard (untagged) OSC 133
+        // markers, like iTerm2 does. Configuring a token enables Motty-style
+        // per-session proofs and ignores everything else.
+        let (body, owned) = if self.shell_token.is_empty() {
+            (text, true)
+        } else {
+            let suffix = format!(";motty={}", self.shell_token);
+            match text.strip_suffix(&suffix) {
+                Some(b) => (b, true),
+                None => return, // a program's marker, not our shell's
+            }
+        };
+        match body {
+            "A" => {
+                self.prompt_drawing = owned;
+                self.command_running = false;
+                self.prompt_ready_owned = false;
+                self.emit_shell_event(ShellEvent::PromptStart { owned });
+            }
+            "B" => {
+                self.prompt_drawing = false;
+                self.prompt_ready_owned = owned;
+                self.emit_shell_event(ShellEvent::PromptReady { owned });
+            }
+            "C" => {
+                self.prompt_drawing = false;
+                self.prompt_ready_owned = false;
+                self.command_running = true;
+                self.emit_shell_event(ShellEvent::CommandStart { owned });
+            }
+            _ if body.starts_with("D;") => {
+                let code = body[2..].parse::<i32>().unwrap_or(-1);
+                self.prompt_ready_owned = false;
+                self.command_running = false;
+                self.emit_shell_event(ShellEvent::CommandFinished { code, owned });
+            }
+            _ => {}
+        }
     }
 
     /// Feed bytes from the remote side.
@@ -467,7 +573,7 @@ impl Screen {
         self.alt = None;
         self.charset = [Charset::Ascii; 2];
         self.active_charset = 0;
-        self.modes = Modes { autowrap: true, insert: false, app_cursor_keys: false, bracketed_paste: false, mouse_btn: false, mouse_btn_event: false, mouse_any: false, mouse_sgr: false };
+        self.modes = Modes { autowrap: true, insert: false, app_cursor_keys: false, bracketed_paste: false, mouse_btn: false, mouse_btn_event: false, mouse_any: false, mouse_sgr: false, focus: false };
         self.cursor = Cursor {
             row: 0,
             col: 0,
@@ -478,6 +584,11 @@ impl Screen {
         };
         self.scrollback.clear();
         self.title.clear();
+        self.cwd = None;
+        self.shell_events.clear();
+        self.prompt_ready_owned = false;
+        self.prompt_drawing = false;
+        self.command_running = false;
         self.clear_all();
     }
 
@@ -865,11 +976,39 @@ impl Perform for Screen {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if let Some(&op) = params.first() {
-            if (op == b"0" || op == b"2") && params.len() > 1 {
-                let title: Vec<u8> = params[1..].join(&b' ');
+        let Some(&op) = params.first() else { return };
+        if params.len() <= 1 {
+            return;
+        }
+        // Paths may contain ';', so reconstruct the original payload.
+        let joined = params[1..].join(&b';');
+        let text = String::from_utf8_lossy(&joined);
+        match op {
+            b"0" | b"2" => {
+                let title = params[1..].join(&b' ');
                 self.title = String::from_utf8_lossy(&title).into_owned();
             }
+            b"7" => {
+                if let Some(cwd) = parse_osc7(&text) {
+                    let owned = self.prompt_drawing || self.prompt_ready_owned;
+                    if self.cwd.as_ref() != Some(&cwd) {
+                        self.emit_shell_event(ShellEvent::CwdChanged { cwd: cwd.clone(), owned });
+                    }
+                    self.cwd = Some(cwd);
+                }
+            }
+            b"9" if params.get(1).copied() == Some(b"9") => {
+                let value = params[2..].join(&b';');
+                let value = String::from_utf8_lossy(&value);
+                if let Some(cwd) = parse_windows_cwd(&value) {
+                    if self.cwd.as_ref() != Some(&cwd) {
+                        self.emit_shell_event(ShellEvent::CwdChanged { cwd: cwd.clone(), owned: false });
+                    }
+                    self.cwd = Some(cwd);
+                }
+            }
+            b"133" => self.handle_osc133(&text),
+            _ => {}
         }
     }
 
@@ -918,6 +1057,7 @@ impl Screen {
                 1002 => self.modes.mouse_btn_event = enable,
                 1003 => self.modes.mouse_any = enable,
                 1006 => self.modes.mouse_sgr = enable,
+                1004 => self.modes.focus = enable,
                 _ => {}
             }
         }
@@ -1093,5 +1233,49 @@ mod tests {
         feed(&mut s, "\x1b[1;1H\x1bM");
         assert_eq!(s.line(0)[0].ch, ' ');
         assert_eq!(s.line(1)[0].ch, 'a');
+    }
+
+    #[test]
+    fn shell_integration_tracks_prompt_and_cwd() {
+        let mut s = Screen::new(30, 4, 10);
+        s.set_shell_token("t1");
+        feed(&mut s, "\x1b]133;A;motty=t1\x07$ \x1b]7;file://box/home/me\x07\x1b]133;B;motty=t1\x07");
+        assert!(s.at_prompt());
+        assert_eq!(s.working_directory().unwrap().path, "/home/me");
+        let ev = s.take_shell_events();
+        assert_eq!(ev.len(), 3);
+        assert!(matches!(ev[0], ShellEvent::PromptStart { owned: true }));
+        assert!(matches!(ev[1], ShellEvent::CwdChanged { owned: true, .. }));
+        assert!(matches!(ev[2], ShellEvent::PromptReady { owned: true }));
+
+        feed(&mut s, "\x1b]133;C;motty=t1\x07");
+        assert!(!s.at_prompt());
+        feed(&mut s, "\x1b]133;D;0;motty=t1\x07");
+        assert!(matches!(s.take_shell_events().last(), Some(ShellEvent::CommandFinished { code: 0, owned: true })));
+    }
+
+    #[test]
+    fn foreign_shell_markers_are_ignored() {
+        let mut s = Screen::new(20, 3, 10);
+        s.set_shell_token("mine");
+        feed(&mut s, "\x1b]133;B;motty=attacker\x07\x1b]133;C\x07");
+        assert!(s.take_shell_events().is_empty());
+        assert!(!s.at_prompt());
+    }
+
+    #[test]
+    fn windows_cwd_osc_reports_directory() {
+        let mut s = Screen::new(20, 3, 10);
+        feed(&mut s, "\x1b]9;9;C:\\Users\\me\x07");
+        assert_eq!(s.working_directory().unwrap().path, r"C:\Users\me");
+    }
+
+    #[test]
+    fn focus_mode_1004_is_tracked() {
+        let mut s = Screen::new(10, 2, 10);
+        feed(&mut s, "\x1b[?1004h");
+        assert!(s.modes().focus);
+        feed(&mut s, "\x1b[?1004l");
+        assert!(!s.modes().focus);
     }
 }

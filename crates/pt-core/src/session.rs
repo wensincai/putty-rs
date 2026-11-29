@@ -26,9 +26,39 @@ pub struct HostKeyInfo {
     pub note: Option<String>,
 }
 
+/// SSH-level keepalives. `secs`/`max` correspond to OpenSSH's
+/// `ServerAliveInterval` and `ServerAliveCountMax`.
+#[derive(Debug, Clone, Copy)]
+pub struct KeepaliveConfig {
+    pub enabled: bool,
+    pub secs: u64,
+    pub max: u32,
+}
+
+impl Default for KeepaliveConfig {
+    fn default() -> Self {
+        Self { enabled: true, secs: 30, max: 3 }
+    }
+}
+
+/// Details shown to the user before a new host key is trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostKeyPrompt {
+    pub host: String,
+    pub port: u16,
+    pub key_type: String,
+    pub fingerprint: String,
+}
+
+pub type HostKeyPromptFn = Arc<dyn Fn(&HostKeyPrompt) -> bool + Send + Sync>;
+
 pub struct ConnectOptions {
     pub profile: SessionProfile,
     pub host_key_policy: HostKeyPolicy,
+    /// Called before a new key is appended to known_hosts. Returning false
+    /// aborts the connection *before any credentials are sent*.
+    pub host_key_prompt: Option<HostKeyPromptFn>,
+    pub keepalive: KeepaliveConfig,
     /// Password for password auth; `None` means "ask the prompt callback".
     pub password: Option<String>,
     /// Called lazily only if password auth is actually attempted.
@@ -42,6 +72,8 @@ impl ConnectOptions {
         ConnectOptions {
             profile,
             host_key_policy: HostKeyPolicy::default(),
+            host_key_prompt: None,
+            keepalive: KeepaliveConfig::default(),
             password: None,
             password_prompt: None,
             key_passphrase: None,
@@ -69,6 +101,7 @@ pub struct ClientHandler {
     host: String,
     port: u16,
     state: Arc<Mutex<HostKeyState>>,
+    host_key_prompt: Option<HostKeyPromptFn>,
 }
 
 impl ClientHandler {
@@ -78,8 +111,9 @@ impl ClientHandler {
         host: String,
         port: u16,
         state: Arc<Mutex<HostKeyState>>,
+        host_key_prompt: Option<HostKeyPromptFn>,
     ) -> Self {
-        ClientHandler { policy, known, host, port, state }
+        ClientHandler { policy, known, host, port, state, host_key_prompt }
     }
 }
 
@@ -114,6 +148,7 @@ impl client::Handler for ClientHandler {
             }
         };
 
+        let is_new = matches!(verdict, Verdict::Unknown);
         match known_hosts::evaluate(
             self.policy,
             &verdict,
@@ -127,7 +162,20 @@ impl client::Handler for ClientHandler {
             }
             Ok(_) => {
                 let mut note = None;
-                if matches!(verdict, Verdict::Unknown) && self.policy == HostKeyPolicy::AcceptNew {
+                if is_new && self.policy == HostKeyPolicy::AcceptNew {
+                    if let Some(prompt) = &self.host_key_prompt {
+                        let request = HostKeyPrompt {
+                            host: self.host.clone(),
+                            port: self.port,
+                            key_type: key_type.clone(),
+                            fingerprint: fingerprint.clone(),
+                        };
+                        if !prompt(&request) {
+                            self.state.lock().unwrap().error =
+                                Some(format!("host key for {} not trusted by user", self.host));
+                            return Ok(false);
+                        }
+                    }
                     match self.known.append(&self.host, self.port, &key_type, &key_b64) {
                         Ok(()) => {
                             note = Some(format!("added to {}", self.known.path().display()));
@@ -175,8 +223,11 @@ pub async fn connect(opts: ConnectOptions) -> Result<Connected> {
 
     let cfg = client::Config {
         nodelay: true,
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
+        keepalive_interval: opts
+            .keepalive
+            .enabled
+            .then(|| Duration::from_secs(opts.keepalive.secs.max(5))),
+        keepalive_max: opts.keepalive.max.max(1) as usize,
         inactivity_timeout: None,
         ..Default::default()
     };
@@ -189,6 +240,7 @@ pub async fn connect(opts: ConnectOptions) -> Result<Connected> {
         profile.host.clone(),
         profile.port,
         shared.clone(),
+        opts.host_key_prompt.clone(),
     );
 
     let mut handle = match client::connect_stream(Arc::new(cfg), stream, handler).await {

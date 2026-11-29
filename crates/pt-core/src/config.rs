@@ -321,6 +321,11 @@ pub struct SessionProfile {
     pub terminal: TerminalPrefs,
     #[serde(default)]
     pub forwards: Vec<ForwardSpec>,
+    /// Per-host keepalive overrides; `None` uses the global preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_max: Option<u32>,
 }
 
 fn default_ssh_port() -> u16 {
@@ -338,6 +343,8 @@ impl SessionProfile {
             proxy: None,
             terminal: TerminalPrefs::default(),
             forwards: Vec::new(),
+            keepalive_secs: None,
+            keepalive_max: None,
         }
     }
 
@@ -359,6 +366,15 @@ pub struct GlobalPrefs {
     pub keepalive: bool,
     #[serde(default = "default_keepalive")]
     pub keepalive_secs: u64,
+    #[serde(default = "default_keepalive_max")]
+    pub keepalive_max: u32,
+    /// Name of the selected Xresources colour scheme; `None` = PuTTY default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+}
+
+fn default_keepalive_max() -> u32 {
+    3
 }
 
 fn default_true() -> bool {
@@ -374,6 +390,8 @@ impl Default for GlobalPrefs {
             terminal: TerminalPrefs::default(),
             keepalive: true,
             keepalive_secs: 30,
+            keepalive_max: 3,
+            scheme: None,
         }
     }
 }

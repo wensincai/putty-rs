@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod cmdhistory;
 pub mod config;
 pub mod error;
 pub mod exec;
@@ -32,4 +33,7 @@ pub use error::{PtError, Result};
 pub use config::{
     AuthConfig, AuthMethod, Config, ForwardSpec, HostKeyPolicy, ProxyConfig, SessionProfile,
 };
-pub use session::{connect, ConnectOptions, Connected, HostKeyInfo};
+pub use session::{
+    connect, ConnectOptions, Connected, HostKeyInfo, HostKeyPrompt, HostKeyPromptFn,
+    KeepaliveConfig,
+};

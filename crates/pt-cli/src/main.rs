@@ -56,6 +56,18 @@ struct Cli {
     #[arg(long, default_value = "accept-new")]
     host_key_policy: String,
 
+    /// ServerAliveInterval in seconds
+    #[arg(long, value_name = "SECS")]
+    keepalive_secs: Option<u64>,
+
+    /// ServerAliveCountMax
+    #[arg(long, value_name = "COUNT")]
+    keepalive_max: Option<u32>,
+
+    /// Disable SSH keepalives
+    #[arg(long)]
+    no_keepalive: bool,
+
     /// Verbose logging (-v, -vv)
     #[arg(short = 'v', long, action = ArgAction::Count)]
     verbose: u8,
@@ -292,6 +304,30 @@ fn run(cli: Cli) -> Result<i32> {
     opts.host_key_policy = policy;
     opts.password = password;
     opts.password_prompt = prompt_password;
+    opts.keepalive = pt_core::KeepaliveConfig {
+        enabled: !cli.no_keepalive,
+        secs: cli.keepalive_secs.unwrap_or(30),
+        max: cli.keepalive_max.unwrap_or(3),
+    };
+    if !cli.batch && policy == HostKeyPolicy::AcceptNew && std::io::stdin().is_terminal() {
+        opts.host_key_prompt = Some(Arc::new(|req| {
+            eprintln!(
+                "The authenticity of host '{} ({})' can't be established.\n\
+                 {} key fingerprint is {}.",
+                pt_core::known_hosts::host_field(&req.host, req.port),
+                req.host,
+                req.key_type,
+                req.fingerprint
+            );
+            eprint!("Are you sure you want to continue connecting (yes/no)? ");
+            let _ = std::io::stdout().flush();
+            let mut answer = String::new();
+            if std::io::stdin().read_line(&mut answer).is_err() {
+                return false;
+            }
+            matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y")
+        }));
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

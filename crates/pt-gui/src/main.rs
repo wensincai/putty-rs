@@ -11,12 +11,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod creds;
+mod scheme;
+mod schemes_data;
 
 use eframe::egui;
+use pt_core::cmdhistory::{RecordContext, Store as CmdHistory};
 use pt_core::config::{Config, SessionProfile};
 use pt_core::shell::{run_shell, InputMsg, ShellChunk, ShellOptions};
-use pt_core::ConnectOptions;
-use pt_term::{Cell, Color, Screen};
+use pt_core::{ConnectOptions, HostKeyPrompt, KeepaliveConfig};
+use pt_term::{Cell, Color, Screen, ShellEvent};
+use scheme::Scheme;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -37,6 +41,18 @@ enum UiEvent {
     Connected { tab: u64, fingerprint: String },
     Closed { tab: u64, status: Option<u32> },
     Failed { tab: u64, message: String },
+    HostKeyRequest {
+        tab: u64,
+        request: HostKeyPrompt,
+        reply: Sender<bool>,
+    },
+}
+
+/// Pending fingerprint confirmation shown to the user.
+struct HostKeyDialog {
+    tab: u64,
+    request: HostKeyPrompt,
+    reply: Sender<bool>,
 }
 
 /// Selection shape: PuTTY's normal flow selection, or the rectangular
@@ -47,13 +63,15 @@ enum SelKind {
     Rect,
 }
 
+type Selection = ((usize, usize), (usize, usize), SelKind);
+
 struct Session {
     screen: Screen,
     input: tokio::sync::mpsc::UnboundedSender<InputMsg>,
     connected: bool,
     error: Option<String>,
     scroll: usize,
-    selection: Option<((usize, usize), (usize, usize), SelKind)>,
+    selection: Option<Selection>,
     drag_anchor: Option<((usize, usize), SelKind)>,
     fingerprint: String,
     /// Last mouse cell, for mouse-reporting motion edge detection (1003).
@@ -61,6 +79,12 @@ struct Session {
     /// Target whose password came from the OS credential store, so a rejected
     /// secret can be dropped and the user asked for a fresh one.
     stored_pw_target: Option<String>,
+    /// Row/column where the current shell prompt started (OSC 133 A/B).
+    prompt_row: Option<usize>,
+    prompt_col: usize,
+    prompt_text: String,
+    /// Ghost text accepted with Right or End.
+    ghost: Option<String>,
 }
 
 /// One terminal tab: a live (or failing) SSH session and its UI state.
@@ -83,6 +107,8 @@ struct Form {
     password: String,
     cols: u16,
     rows: u16,
+    keepalive_secs: u64,
+    keepalive_max: u32,
     edit_index: Option<usize>,
 }
 
@@ -100,6 +126,8 @@ impl Default for Form {
             password: String::new(),
             cols: 80,
             rows: 24,
+            keepalive_secs: 30,
+            keepalive_max: 3,
             edit_index: None,
         }
     }
@@ -125,6 +153,10 @@ struct App {
     /// Target of the session whose password was read from the credential
     /// store for the current connection attempt.
     stored_pw_target: Option<String>,
+    /// Per-host command history; passwords and pasted lines are never stored.
+    history: CmdHistory,
+    host_key_dialog: Option<HostKeyDialog>,
+    schemes: Vec<Scheme>,
 }
 
 /// Password asked at connect time; only persisted to the OS credential store
@@ -141,6 +173,11 @@ impl App {
         style.visuals = egui::Visuals::dark();
         cc.egui_ctx.set_style(style);
         let cfg = Config::load().unwrap_or_default();
+        let history_path = Config::path()
+            .map(|p| p.with_file_name("command_history.json"))
+            .unwrap_or_else(|_| std::path::PathBuf::from("command_history.json"));
+        let history = CmdHistory::open(history_path);
+        let schemes = scheme::all();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(2)
@@ -161,6 +198,9 @@ impl App {
             theme_dark: true,
             pw_dialog: None,
             stored_pw_target: None,
+            history,
+            host_key_dialog: None,
+            schemes,
         }
     }
 
@@ -236,19 +276,46 @@ impl App {
                 scroll: 0,
             selection: None,
             drag_anchor: None,
-            fingerprint: String::new(),
-            last_mouse: None,
-            stored_pw_target: self.stored_pw_target.take(),
+                fingerprint: String::new(),
+                last_mouse: None,
+                stored_pw_target: self.stored_pw_target.take(),
+                prompt_row: None,
+                prompt_col: 0,
+                prompt_text: String::new(),
+                ghost: None,
             }),
         });
         self.active_tab = Some(id);
 
         let evt = self.evt_tx.clone();
+        let evt_prompt = self.evt_tx.clone();
+        let ctx_prompt = ctx.clone();
         let ctx2 = ctx.clone();
         let term = profile.terminal.term.clone();
+        let keepalive = KeepaliveConfig {
+            enabled: self.cfg.defaults.keepalive,
+            secs: profile.keepalive_secs.unwrap_or(self.cfg.defaults.keepalive_secs),
+            max: profile.keepalive_max.unwrap_or(self.cfg.defaults.keepalive_max),
+        };
         self.rt.spawn(async move {
             let mut opts = ConnectOptions::new(profile);
             opts.password = password;
+            opts.keepalive = keepalive;
+            opts.host_key_prompt = Some(std::sync::Arc::new(move |req: &HostKeyPrompt| {
+                let (tx, rx) = channel();
+                if evt_prompt
+                    .send(UiEvent::HostKeyRequest {
+                        tab: id,
+                        request: req.clone(),
+                        reply: tx,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+                ctx_prompt.request_repaint();
+                rx.recv().unwrap_or(false)
+            }));
             let result = async {
                 let connected = pt_core::connect(opts).await?;
                 let _ = evt.send(UiEvent::Connected {
@@ -287,17 +354,59 @@ impl App {
         });
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.evt_rx.try_recv() {
             match ev {
                 UiEvent::Output { tab, data } => {
-                    if let Some(t) = self.tab_mut(tab) {
+                    // Owned strings are collected here and applied to the
+                    // history store after the tab borrow ends.
+                    let mut pending: Vec<(String, String, String, bool)> = Vec::new();
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
                         if let Some(s) = &mut t.session {
                             s.screen.feed(&data);
                             for r in s.screen.take_responses() {
                                 let _ = s.input.send(InputMsg::Data(r));
                             }
+                            for ev in s.screen.take_shell_events() {
+                                match ev {
+                                    ShellEvent::PromptStart { .. } | ShellEvent::PromptReady { .. } => {
+                                        let c = s.screen.cursor();
+                                        s.prompt_row = Some(c.row);
+                                        s.prompt_col = c.col;
+                                        s.prompt_text = s.screen.line_text(c.row);
+                                        s.ghost = None;
+                                    }
+                                    ShellEvent::CommandStart { owned } => {
+                                        if let Some(row) = s.prompt_row.take() {
+                                            let line = s.screen.line_text(row);
+                                            let command: String = line.chars().skip(s.prompt_col).collect();
+                                            let command = command.trim().to_string();
+                                            if !command.is_empty() {
+                                                pending.push((
+                                                    t.title.clone(),
+                                                    command,
+                                                    s.prompt_text.clone(),
+                                                    owned,
+                                                ));
+                                            }
+                                        }
+                                        s.ghost = None;
+                                    }
+                                    ShellEvent::CommandFinished { .. } => s.ghost = None,
+                                    ShellEvent::CwdChanged { .. } => {}
+                                }
+                            }
                         }
+                    }
+                    for (host, command, prompt, owned) in pending {
+                        let ctx = RecordContext {
+                            host: &host,
+                            prompt: &prompt,
+                            owned,
+                            in_alt_screen: false,
+                            from_paste: false,
+                        };
+                        self.history.record(&command, &ctx);
                     }
                 }
                 UiEvent::Connected { tab, fingerprint } => {
@@ -309,7 +418,8 @@ impl App {
                         }
                     }
                 }
-                UiEvent::Closed { tab, status: _ } => {
+                UiEvent::Closed { tab, status } => {
+                    tracing::info!(status = ?status, "session closed");
                     // The remote shell exited (exit/logout, or the connection
                     // dropped after the session was up): the tab has nothing
                     // left to show, so close it. Authentication and connection
@@ -319,6 +429,13 @@ impl App {
                     if self.active_tab == Some(tab) {
                         self.active_tab = self.tabs.last().map(|t| t.id);
                     }
+                }
+                UiEvent::HostKeyRequest { tab, request, reply } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                        t.status = format!("confirm host key for {}", t.title);
+                    }
+                    self.host_key_dialog = Some(HostKeyDialog { tab, request, reply });
+                    ctx.request_repaint();
                 }
                 UiEvent::Failed { tab, message } => {
                     let Some(t) = self.tab_mut(tab) else {
@@ -377,6 +494,8 @@ impl App {
         };
         p.terminal.cols = f.cols;
         p.terminal.rows = f.rows;
+        p.keepalive_secs = Some(f.keepalive_secs);
+        p.keepalive_max = Some(f.keepalive_max);
         // A non-empty password field means "remember this password" — for
         // both Save and Save & connect. Empty keeps whatever is stored.
         if !f.password.is_empty() {
@@ -431,17 +550,19 @@ fn palette(idx: u8) -> egui::Color32 {
     egui::Color32::from_rgb(f(r), f(g), f(b))
 }
 
-fn color_of(c: Color, default: egui::Color32) -> egui::Color32 {
+fn color_of(c: Color, default: egui::Color32, scheme: Option<&Scheme>) -> egui::Color32 {
     match c {
         Color::Default => default,
-        Color::Indexed(i) => palette(i),
+        Color::Indexed(i) => scheme.map_or_else(|| palette(i), |s| s.palette(i)),
         Color::Rgb(r, g, b) => egui::Color32::from_rgb(r, g, b),
     }
 }
 
-fn cell_colors(cell: &Cell) -> (egui::Color32, egui::Color32) {
-    let mut fg = color_of(cell.attrs.fg, egui::Color32::from_rgb(204, 204, 204));
-    let mut bg = color_of(cell.attrs.bg, egui::Color32::from_rgb(12, 12, 12));
+fn cell_colors(cell: &Cell, scheme: Option<&Scheme>) -> (egui::Color32, egui::Color32) {
+    let default_fg = scheme.map_or(egui::Color32::from_rgb(204, 204, 204), |s| s.foreground);
+    let default_bg = scheme.map_or(egui::Color32::from_rgb(12, 12, 12), |s| s.background);
+    let mut fg = color_of(cell.attrs.fg, default_fg, scheme);
+    let mut bg = color_of(cell.attrs.bg, default_bg, scheme);
     if cell.attrs.reverse {
         std::mem::swap(&mut fg, &mut bg);
     }
@@ -675,7 +796,7 @@ fn key_bytes(key: egui::Key, mods: egui::Modifiers, app_cursor: bool) -> Option<
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
+        self.drain_events(ctx);
         let status = self
             .active_tab
             .and_then(|id| self.tabs.iter().find(|t| t.id == id))
@@ -708,6 +829,29 @@ impl eframe::App for App {
                         egui::Visuals::light()
                     };
                     ctx.set_style(style);
+                }
+                ui.separator();
+                ui.label("Scheme");
+                let default_scheme = "PuTTY default".to_string();
+                let mut selected = self
+                    .cfg
+                    .defaults
+                    .scheme
+                    .clone()
+                    .unwrap_or_else(|| default_scheme.clone());
+                let names: Vec<String> = self.schemes.iter().map(|s| s.name.clone()).collect();
+                egui::ComboBox::from_id_salt("colour-scheme")
+                    .selected_text(&selected)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut selected, default_scheme.clone(), &default_scheme);
+                        for name in &names {
+                            ui.selectable_value(&mut selected, name.clone(), name);
+                        }
+                    });
+                if selected != self.cfg.defaults.scheme.clone().unwrap_or(default_scheme) {
+                    self.cfg.defaults.scheme =
+                        (selected != "PuTTY default").then_some(selected);
+                    let _ = self.cfg.save();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(&status);
@@ -824,6 +968,12 @@ impl eframe::App for App {
                         password: String::new(),
                         cols: s.terminal.cols,
                         rows: s.terminal.rows,
+                        keepalive_secs: s
+                            .keepalive_secs
+                            .unwrap_or(self.cfg.defaults.keepalive_secs),
+                        keepalive_max: s
+                            .keepalive_max
+                            .unwrap_or(self.cfg.defaults.keepalive_max),
                         edit_index: Some(i),
                     };
                     self.show_form = true;
@@ -856,9 +1006,14 @@ impl eframe::App for App {
                 return;
             };
             let font_size = self.cfg.defaults.terminal.font_size;
+            let history = &self.history;
+            let active_scheme = self.cfg.defaults.scheme.as_deref().and_then(|name| {
+                self.schemes.iter().find(|s| s.name == name)
+            });
             let tab = &mut self.tabs[idx];
+            let host = tab.title.clone();
             match &mut tab.session {
-                Some(sess) => draw_terminal(sess, font_size, ui),
+                Some(sess) => draw_terminal(sess, &host, font_size, ui, history, active_scheme),
                 None => {
                     ui.centered_and_justified(|ui| {
                         ui.label(&tab.status);
@@ -906,6 +1061,17 @@ impl eframe::App for App {
                                 ui.label("×");
                                 ui.add(egui::DragValue::new(&mut self.form.rows).range(5..=200));
                             });
+                            ui.end_row();
+                            ui.label("Keepalive interval (s)");
+                            ui.add(
+                                egui::DragValue::new(&mut self.form.keepalive_secs)
+                                    .range(5..=3600),
+                            );
+                            ui.end_row();
+                            ui.label("Keepalive max misses");
+                            ui.add(
+                                egui::DragValue::new(&mut self.form.keepalive_max).range(1..=20),
+                            );
                             ui.end_row();
                         });
                     ui.separator();
@@ -983,12 +1149,60 @@ impl eframe::App for App {
                 _ => {}
             }
         }
+
+        // Host-key confirmation: the SSH task is blocked on this answer, but
+        // the UI thread keeps repainting, so the modal stays responsive.
+        if let Some(d) = self.host_key_dialog.take() {
+            let mut open = true;
+            let mut answer: Option<bool> = None;
+            egui::Window::new(format!("Confirm host key — session {}", d.tab))
+                .open(&mut open)
+                .default_width(460.0)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Host: {}:{}",
+                        d.request.host, d.request.port
+                    ));
+                    ui.label(format!("Key type: {}", d.request.key_type));
+                    ui.label("SHA256 fingerprint:");
+                    ui.monospace(&d.request.fingerprint);
+                    ui.separator();
+                    ui.label(
+                        "Only accept if you verified this fingerprint out of band. \
+                         The key will be saved to known_hosts.",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Trust and connect").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            if !open && answer.is_none() {
+                answer = Some(false);
+            }
+            match answer {
+                Some(a) => {
+                    let _ = d.reply.send(a);
+                }
+                None => self.host_key_dialog = Some(d),
+            }
+        }
     }
 }
 
 /// Draw one session's terminal grid and route its input. A free function so
 /// the borrow of the tab does not go through `App`.
-fn draw_terminal(sess: &mut Session, font_size: f32, ui: &mut egui::Ui) {
+fn draw_terminal(
+    sess: &mut Session,
+    host: &str,
+    font_size: f32,
+    ui: &mut egui::Ui,
+    history: &CmdHistory,
+    scheme: Option<&Scheme>,
+) {
     let font = egui::FontId::monospace(font_size);
         let (cw, ch) = {
             let g = ui
@@ -1016,7 +1230,8 @@ fn draw_terminal(sess: &mut Session, font_size: f32, ui: &mut egui::Ui) {
             egui::Sense::click_and_drag(),
         );
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(12, 12, 12));
+        let base_bg = scheme.map_or(egui::Color32::from_rgb(12, 12, 12), |s| s.background);
+        painter.rect_filled(rect, 0.0, base_bg);
 
         // scrollback offset: 0 = live screen
         let scroll = sess.scroll.min(sess.screen.scrollback_len());
@@ -1033,9 +1248,9 @@ fn draw_terminal(sess: &mut Session, font_size: f32, ui: &mut egui::Ui) {
                 if cell.width == 0 {
                     continue; // right half of a wide char
                 }
-                let (fg, bg) = cell_colors(cell);
+                let (fg, bg) = cell_colors(cell, scheme);
                 let pos = egui::pos2(rect.left() + x as f32 * cw, rect.top() + y as f32 * ch);
-                if bg != egui::Color32::from_rgb(12, 12, 12) {
+                if bg != base_bg {
                     painter.rect_filled(egui::Rect::from_min_size(pos, egui::vec2(cw, ch)), 0.0, bg);
                 }
                 if cell.ch != ' ' {
@@ -1083,8 +1298,40 @@ fn draw_terminal(sess: &mut Session, font_size: f32, ui: &mut egui::Ui) {
             painter.rect_filled(
                 egui::Rect::from_min_size(pos, egui::vec2(cw, ch)),
                 0.0,
-                egui::Color32::from_rgba_unmultiplied(200, 200, 200, 110),
+                scheme
+                    .map(|s| s.cursor.gamma_multiply(0.6))
+                    .unwrap_or(egui::Color32::from_rgba_unmultiplied(200, 200, 200, 110)),
             );
+        }
+
+        // ---- inline command suggestion: dim continuation of the current line
+        sess.ghost = None;
+        if scroll == 0 && sess.screen.at_prompt() && sess.selection.is_none() {
+            let c = sess.screen.cursor();
+            if let Some(row) = sess.prompt_row {
+                if row == c.row && c.col >= sess.prompt_col {
+                    let line = sess.screen.line_text(c.row);
+                    let prefix: String = line
+                        .chars()
+                        .skip(sess.prompt_col)
+                        .take(c.col - sess.prompt_col)
+                        .collect();
+                    if let Some(entry) = history.suggest(&prefix, host, 1).first() {
+                        if entry.command.len() > prefix.len() {
+                            let rest = entry.command[prefix.len()..].to_string();
+                            let pos = egui::pos2(rect.left() + c.col as f32 * cw, rect.top() + c.row as f32 * ch);
+                            painter.text(
+                                pos,
+                                egui::Align2::LEFT_TOP,
+                                &rest,
+                                font.clone(),
+                                egui::Color32::from_rgba_unmultiplied(180, 180, 180, 110),
+                            );
+                            sess.ghost = Some(rest);
+                        }
+                    }
+                }
+            }
         }
 
         // ---- input
@@ -1121,6 +1368,7 @@ fn draw_terminal(sess: &mut Session, font_size: f32, ui: &mut egui::Ui) {
         for ev in events {
             match ev {
                 egui::Event::Text(t) if focused => {
+                    sess.ghost = None;
                     // Alt+char is the Meta prefix (Alt-b/Alt-f word jump in
                     // readline). AltGr reports ctrl+alt, so exclude it.
                     let bytes = if cur_mods.alt && !cur_mods.ctrl {
@@ -1134,6 +1382,7 @@ fn draw_terminal(sess: &mut Session, font_size: f32, ui: &mut egui::Ui) {
                 }
                 // IME commits (Chinese/Japanese/…) arrive here, not as Text.
                 egui::Event::Ime(egui::ImeEvent::Commit(t)) if focused => {
+                    sess.ghost = None;
                     let _ = sess.input.send(InputMsg::Data(t.into_bytes()));
                 }
                 egui::Event::Key {
@@ -1188,6 +1437,16 @@ fn draw_terminal(sess: &mut Session, font_size: f32, ui: &mut egui::Ui) {
                             _ => {}
                         }
                     }
+                    // Accept the dim suggestion with Right or End, like Motty.
+                    let ghost = sess.ghost.take();
+                    if let Some(text) = ghost.as_ref() {
+                        let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd;
+                        if plain && matches!(key, egui::Key::ArrowRight | egui::Key::End) {
+                            let _ = sess.input.send(InputMsg::Data(text.as_bytes().to_vec()));
+                            continue;
+                        }
+                    }
+                    sess.ghost = ghost;
                     if let Some(bytes) = key_bytes(key, modifiers, app_cursor) {
                         let _ = sess.input.send(InputMsg::Data(bytes));
                     }
@@ -1416,6 +1675,10 @@ mod tests {
             fingerprint: String::new(),
             last_mouse: None,
             stored_pw_target: None,
+            prompt_row: None,
+            prompt_col: 0,
+            prompt_text: String::new(),
+            ghost: None,
         };
         // X10 fallback (no 1006): "ESC [ M" + byte(32+btn) + col + row
         mouse_report(&sess, 0, (10, 5), false, egui::Modifiers::default());
