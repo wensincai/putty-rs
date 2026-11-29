@@ -867,27 +867,30 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         let mut close_id = None;
                         let mut select_id = None;
+                        // Dark theme: pastel green/red status text works on the
+                        // dark selected tab. Light theme: black text with a
+                        // filled/hollow dot keeps the status readable on egui's
+                        // light-blue selection background.
+                        let dark_mode = ui.visuals().dark_mode;
                         for t in &self.tabs {
                             let selected = self.active_tab == Some(t.id);
-                            // Colour instead of a status glyph: egui's default
-                            // fonts lack most dingbats (U+2715 ✕ renders as a
-                            // tofu box), but colours are always available.
-                            let color = if t
+                            let connected = t
                                 .session
                                 .as_ref()
-                                .is_some_and(|s| s.connected)
-                            {
-                                egui::Color32::from_rgb(140, 220, 140)
+                                .is_some_and(|s| s.connected);
+                            let label = if dark_mode {
+                                let color = if connected {
+                                    egui::Color32::from_rgb(140, 220, 140)
+                                } else {
+                                    egui::Color32::from_rgb(235, 130, 120)
+                                };
+                                egui::RichText::new(&t.title).color(color)
                             } else {
-                                egui::Color32::from_rgb(235, 130, 120)
+                                let marker = if connected { "● " } else { "○ " };
+                                egui::RichText::new(format!("{}{}", marker, t.title))
+                                    .color(egui::Color32::from_rgb(20, 20, 20))
                             };
-                            if ui
-                                .selectable_label(
-                                    selected,
-                                    egui::RichText::new(&t.title).color(color),
-                                )
-                                .clicked()
-                            {
+                            if ui.selectable_label(selected, label).clicked() {
                                 select_id = Some(t.id);
                             }
                             // × (U+00D7) is the only cross glyph present in the
