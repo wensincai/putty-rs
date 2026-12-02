@@ -108,7 +108,9 @@ pub struct ProxyConfig {
     pub port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Never persisted: `sessions.json` is plaintext. Front ends keep this in
+    /// the OS credential store and refill it when building a connection.
+    #[serde(skip)]
     pub pass: Option<String>,
 }
 
@@ -326,6 +328,14 @@ pub struct SessionProfile {
     pub keepalive_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keepalive_max: Option<u32>,
+    /// Token that remote shell-integration markers must carry to be trusted.
+    /// `None` accepts untagged OSC 133 markers; set it only when the remote
+    /// shell emits `OSC 133;<marker>;motty=<token>` with the same value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_token: Option<String>,
+    /// Automatic reconnect policy. `None` uses [`crate::reconnect::ReconnectPolicy::default`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect: Option<crate::reconnect::ReconnectPolicy>,
 }
 
 fn default_ssh_port() -> u16 {
@@ -345,6 +355,8 @@ impl SessionProfile {
             forwards: Vec::new(),
             keepalive_secs: None,
             keepalive_max: None,
+            shell_token: None,
+            reconnect: None,
         }
     }
 
@@ -467,6 +479,17 @@ mod tests {
         assert_eq!(p.port, 3128);
         assert_eq!(p.user.as_deref(), Some("alice"));
         assert_eq!(p.pass.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn proxy_password_never_serialized() {
+        let p = ProxyConfig::parse("http://alice:s3cret@proxy.local:3128").unwrap();
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("s3cret"), "proxy password leaked into config: {json}");
+        assert!(!json.contains("\"pass\""), "proxy pass field leaked into config: {json}");
+        let back: ProxyConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.pass, None);
+        assert_eq!(back.user.as_deref(), Some("alice"));
     }
 
     #[test]

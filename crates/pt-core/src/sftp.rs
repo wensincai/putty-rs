@@ -66,7 +66,12 @@ pub struct SftpClient {
 
 impl SftpClient {
     /// Open the SFTP subsystem on a fresh session channel.
-    pub async fn open(handle: &mut Handle<ClientHandler>) -> Result<Self> {
+    ///
+    /// Only `&Handle` is needed: `channel_open_session()` takes `&self`, so a
+    /// shell and one or more SFTP channels can share a single `Arc<Handle>`
+    /// without a mutex. `&mut` would force callers to own the connection
+    /// exclusively, which is impossible when the terminal is already running.
+    pub async fn open(handle: &Handle<ClientHandler>) -> Result<Self> {
         let channel = handle
             .channel_open_session()
             .await

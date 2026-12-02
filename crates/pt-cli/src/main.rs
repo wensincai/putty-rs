@@ -311,21 +311,27 @@ fn run(cli: Cli) -> Result<i32> {
     };
     if !cli.batch && policy == HostKeyPolicy::AcceptNew && std::io::stdin().is_terminal() {
         opts.host_key_prompt = Some(Arc::new(|req| {
-            eprintln!(
-                "The authenticity of host '{} ({})' can't be established.\n\
-                 {} key fingerprint is {}.",
-                pt_core::known_hosts::host_field(&req.host, req.port),
-                req.host,
-                req.key_type,
-                req.fingerprint
-            );
-            eprint!("Are you sure you want to continue connecting (yes/no)? ");
-            let _ = std::io::stdout().flush();
-            let mut answer = String::new();
-            if std::io::stdin().read_line(&mut answer).is_err() {
-                return false;
-            }
-            matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y")
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    eprintln!(
+                        "The authenticity of host '{} ({})' can't be established.\n\
+                         {} key fingerprint is {}.",
+                        pt_core::known_hosts::host_field(&req.host, req.port),
+                        req.host,
+                        req.key_type,
+                        req.fingerprint
+                    );
+                    eprint!("Are you sure you want to continue connecting (yes/no)? ");
+                    let _ = std::io::stdout().flush();
+                    let mut answer = String::new();
+                    if std::io::stdin().read_line(&mut answer).is_err() {
+                        return false;
+                    }
+                    matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y")
+                })
+                .await
+                .unwrap_or(false)
+            })
         }));
     }
 

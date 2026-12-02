@@ -286,7 +286,7 @@ impl Store {
             .iter()
             .filter(|e| host.is_none_or(|h| e.host == h))
             .collect();
-        v.sort_by(|a, b| b.used.cmp(&a.used));
+        v.sort_by_key(|e| std::cmp::Reverse(e.used));
         v.into_iter().take(limit).cloned().collect()
     }
 

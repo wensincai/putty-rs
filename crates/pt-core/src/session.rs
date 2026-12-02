@@ -10,6 +10,9 @@ use crate::auth::{self, AuthReport};
 use crate::config::{AuthMethod, HostKeyPolicy, SessionProfile};
 use crate::error::{PtError, Result};
 use crate::known_hosts::{self, KnownHosts, Verdict};
+use crate::totp::TotpAutofill;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -50,7 +53,15 @@ pub struct HostKeyPrompt {
     pub fingerprint: String,
 }
 
-pub type HostKeyPromptFn = Arc<dyn Fn(&HostKeyPrompt) -> bool + Send + Sync>;
+/// A host-key confirmation request returns a future rather than a plain bool.
+///
+/// The original synchronous callback made the GUI block a tokio worker in
+/// `rx.recv()` while the user read the fingerprint — with the GUI runtime's
+/// two workers, a single confirmation halved the capacity for live sessions.
+/// A future lets the SSH task suspend without occupying a worker; the UI
+/// thread stays free to repaint the modal.
+pub type HostKeyPromptFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+pub type HostKeyPromptFn = Arc<dyn Fn(HostKeyPrompt) -> HostKeyPromptFuture + Send + Sync>;
 
 pub struct ConnectOptions {
     pub profile: SessionProfile,
@@ -64,6 +75,9 @@ pub struct ConnectOptions {
     /// Called lazily only if password auth is actually attempted.
     pub password_prompt: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     pub key_passphrase: Option<String>,
+    /// One TOTP seed for this connection attempt. Shared across every
+    /// keyboard-interactive round so a time step is never reused.
+    pub totp: Option<Arc<TotpAutofill>>,
     pub connect_timeout: Duration,
 }
 
@@ -77,6 +91,7 @@ impl ConnectOptions {
             password: None,
             password_prompt: None,
             key_passphrase: None,
+            totp: None,
             connect_timeout: Duration::from_secs(20),
         }
     }
@@ -170,7 +185,7 @@ impl client::Handler for ClientHandler {
                             key_type: key_type.clone(),
                             fingerprint: fingerprint.clone(),
                         };
-                        if !prompt(&request) {
+                        if !prompt(request).await {
                             self.state.lock().unwrap().error =
                                 Some(format!("host key for {} not trusted by user", self.host));
                             return Ok(false);
@@ -335,7 +350,21 @@ async fn authenticate(
                         report.record(AuthMethod::Password, "accepted", true);
                         return Ok(());
                     }
-                    Ok(_) => report.record(AuthMethod::Password, "server refused", false),
+                    Ok(r) => {
+                        // RFC 4252 partial success: the password was accepted
+                        // but another factor is still required. The next
+                        // method in `order` is normally keyboard-interactive,
+                        // which is where the TOTP seed gets used.
+                        let partial = matches!(
+                            r,
+                            russh::client::AuthResult::Failure { partial_success: true, .. }
+                        );
+                        report.record(
+                            AuthMethod::Password,
+                            if partial { "accepted; second factor required" } else { "server refused" },
+                            false,
+                        );
+                    }
                     Err(e) => report.record(AuthMethod::Password, format!("{e}"), false),
                 }
             }
@@ -355,7 +384,7 @@ async fn authenticate(
                     report.record(AuthMethod::KeyboardInteractive, "no password supplied", false);
                     continue;
                 };
-                match keyboard_interactive(handle, &user, &pw).await {
+                match keyboard_interactive(handle, &user, &pw, opts.totp.as_deref()).await {
                     Ok(true) => {
                         report.record(AuthMethod::KeyboardInteractive, "accepted", true);
                         return Ok(());
@@ -374,14 +403,51 @@ async fn authenticate(
     ))
 }
 
-/// Keyboard-interactive (RFC 4256): start the exchange, then answer every
-/// round of prompts. Non-echoing prompts (i.e. password-style) receive the
-/// password; echoing prompts receive an empty answer, because we only have a
-/// secret to offer. Bounded rounds guard against a misbehaving server.
+/// Is this prompt asking for a one-time code?
+///
+/// Two details matter and both have been got wrong before:
+///
+/// 1. **Do not look at `echo`.** OTP fields are often echoed on bastion hosts;
+///    requiring `echo == false` misses all of them.
+/// 2. **Check before the password heuristic.** "OTP password:" is common in
+///    PAM modules; asking "is this a password?" first would send the account
+///    password into a field that is frequently logged.
+fn asks_for_otp(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    [
+        "otp", "mfa", "2fa", "one-time", "onetime", "one time", "verif",
+        "passcode", "authenticator", "google auth", "totp", "dynamic code",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+        || text.contains("验证码")
+        || text.contains("动态口令")
+        || text.contains("动态码")
+        || text.contains("一次性")
+}
+
+/// Only non-echoing, password-looking prompts get the saved password.
+fn asks_for_password(text: &str, echo: bool) -> bool {
+    if echo {
+        return false;
+    }
+    let t = text.to_ascii_lowercase();
+    t.contains("password") || t.contains("passwd") || t.contains("密码")
+}
+
+/// Keyboard-interactive (RFC 4256): answer every round locally.
+///
+/// Password-looking prompts get the saved password; OTP-looking prompts get a
+/// code from the configured seed. A failed auto-submit is detected by the
+/// server asking again (KBI retries come as another INFO_REQUEST, not a
+/// FAILURE) and irreversibly downgrades this connection to "prefilled only":
+/// repeated wrong codes lock accounts, and a wrong seed or clock skew will not
+/// fix itself by retrying.
 async fn keyboard_interactive(
     handle: &mut Handle<ClientHandler>,
     user: &str,
     password: &str,
+    totp: Option<&TotpAutofill>,
 ) -> Result<bool> {
     use russh::client::KeyboardInteractiveAuthResponse as Resp;
 
@@ -389,15 +455,91 @@ async fn keyboard_interactive(
         .authenticate_keyboard_interactive_start(user, None)
         .await
         .map_err(|e| PtError::Auth(format!("keyboard-interactive: {e}")))?;
+    let mut saw_challenge = false;
+    let mut auto_submitted = false;
+
     for _ in 0..16 {
         match resp {
             Resp::Success => return Ok(true),
-            Resp::Failure { .. } => return Ok(false),
-            Resp::InfoRequest { prompts, .. } => {
-                let answers: Vec<String> = prompts
-                    .iter()
-                    .map(|p| if p.echo { String::new() } else { password.to_string() })
-                    .collect();
+            Resp::Failure { partial_success, .. } => {
+                if saw_challenge && auto_submitted {
+                    if let Some(t) = totp {
+                        t.disable_auto();
+                    }
+                }
+                if partial_success {
+                    tracing::debug!("keyboard-interactive: server requires another method");
+                }
+                return Ok(false);
+            }
+            Resp::InfoRequest { name, instructions, prompts } => {
+                if auto_submitted {
+                    tracing::warn!("auto-submitted TOTP code was rejected; not auto-submitting again");
+                    if let Some(t) = totp {
+                        t.disable_auto();
+                    }
+                }
+                auto_submitted = false;
+                // Log only the questions, never the answers.
+                tracing::info!(
+                    name = %name,
+                    instructions = %instructions,
+                    prompts = ?prompts.iter().map(|p| (p.prompt.as_str(), p.echo)).collect::<Vec<_>>(),
+                    "keyboard-interactive: server prompts"
+                );
+
+                if prompts.is_empty() {
+                    resp = handle
+                        .authenticate_keyboard_interactive_respond(Vec::new())
+                        .await
+                        .map_err(|e| PtError::Auth(format!("keyboard-interactive: {e}")))?;
+                    continue;
+                }
+
+                let mut answers = Vec::with_capacity(prompts.len());
+                let mut all_filled = true;
+                let mut any_otp = false;
+                for p in &prompts {
+                    let is_otp = asks_for_otp(&p.prompt);
+                    let is_password = !is_otp && asks_for_password(&p.prompt, p.echo);
+                    if !is_password {
+                        saw_challenge = true;
+                    }
+                    let answer = if is_password {
+                        password.to_string()
+                    } else if is_otp {
+                        match totp {
+                            Some(t) if t.auto_submit() => {
+                                any_otp = true;
+                                t.next_code().await
+                            }
+                            Some(_) => {
+                                // Auto-submit was already rejected once. With
+                                // no interactive KBI prompt to hand the code
+                                // back to the user, sending another computed
+                                // code would just burn login attempts.
+                                tracing::warn!("TOTP auto-submit is disabled for this connection; leaving the OTP field empty");
+                                all_filled = false;
+                                String::new()
+                            }
+                            None => {
+                                tracing::warn!("server asked for an OTP but no TOTP seed is configured");
+                                all_filled = false;
+                                String::new()
+                            }
+                        }
+                    } else {
+                        tracing::warn!(prompt = %p.prompt, "unrecognised prompt; answering empty");
+                        all_filled = false;
+                        String::new()
+                    };
+                    answers.push(answer);
+                }
+
+                if all_filled && any_otp && totp.is_some_and(|t| t.auto_submit()) {
+                    tracing::info!("keyboard-interactive: auto-submitting a locally computed TOTP code");
+                    auto_submitted = true;
+                }
                 resp = handle
                     .authenticate_keyboard_interactive_respond(answers)
                     .await
@@ -501,3 +643,34 @@ pub fn describe_target(p: &SessionProfile) -> String {
 
 /// Re-export so downstream crates do not need to name the russh type.
 pub type ClientTcp = TcpStream;
+
+#[cfg(test)]
+mod tests {
+    use super::{asks_for_otp, asks_for_password};
+
+    #[test]
+    fn otp_prompts_are_recognised_regardless_of_echo() {
+        for p in [
+            "OTP code:",
+            "Enter verification code",
+            "One-time password:",
+            "2FA token",
+            "动态口令",
+            "验证码",
+        ] {
+            assert!(asks_for_otp(p), "{p}");
+        }
+        assert!(!asks_for_otp("Password:"));
+    }
+
+    #[test]
+    fn otp_beats_password_for_pam_style_prompts() {
+        let p = "OTP password:";
+        assert!(asks_for_otp(p));
+        // On its own this still looks like a password — which is exactly why
+        // callers must check asks_for_otp first.
+        assert!(asks_for_password(p, false));
+        assert!(asks_for_password("Password:", false));
+        assert!(!asks_for_password("New password (visible):", true));
+    }
+}

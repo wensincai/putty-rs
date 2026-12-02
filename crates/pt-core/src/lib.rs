@@ -23,11 +23,15 @@ pub mod exec;
 pub mod forward;
 pub mod known_hosts;
 pub mod proxy;
+pub mod reconnect;
 pub mod session;
 pub mod shell;
 pub mod sftp;
+pub mod totp;
+pub mod vault;
 
 pub use error::{PtError, Result};
+pub use reconnect::{CloseReason, ReconnectPolicy};
 
 /// Re-export the key types most callers need.
 pub use config::{
@@ -35,5 +39,5 @@ pub use config::{
 };
 pub use session::{
     connect, ConnectOptions, Connected, HostKeyInfo, HostKeyPrompt, HostKeyPromptFn,
-    KeepaliveConfig,
+    HostKeyPromptFuture, KeepaliveConfig,
 };

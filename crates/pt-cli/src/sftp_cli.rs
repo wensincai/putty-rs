@@ -14,7 +14,7 @@ use clap::{ArgAction, Parser, Subcommand};
 use pt_core::config::{HostKeyPolicy, ProxyConfig, SessionProfile};
 use pt_core::sftp::{split_remote_spec, SftpClient};
 use pt_core::{ConnectOptions, PtError, Result};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -162,17 +162,24 @@ fn execute(cli: &SftpCli) -> Result<()> {
     opts.host_key_policy = policy;
     if policy == HostKeyPolicy::AcceptNew && std::io::stdin().is_terminal() {
         opts.host_key_prompt = Some(Arc::new(|req| {
-            eprintln!(
-                "The authenticity of host '{}' can't be established.\n\
-                 {} key fingerprint is {}.",
-                req.host, req.key_type, req.fingerprint
-            );
-            eprint!("Are you sure you want to continue connecting (yes/no)? ");
-            let mut answer = String::new();
-            if std::io::stdin().read_line(&mut answer).is_err() {
-                return false;
-            }
-            matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y")
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    eprintln!(
+                        "The authenticity of host '{}' can't be established.\n\
+                         {} key fingerprint is {}.",
+                        req.host, req.key_type, req.fingerprint
+                    );
+                    eprint!("Are you sure you want to continue connecting (yes/no)? ");
+                    let _ = std::io::stdout().flush();
+                    let mut answer = String::new();
+                    if std::io::stdin().read_line(&mut answer).is_err() {
+                        return false;
+                    }
+                    matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y")
+                })
+                .await
+                .unwrap_or(false)
+            })
         }));
     }
     opts.password = password;
@@ -188,7 +195,7 @@ fn execute(cli: &SftpCli) -> Result<()> {
         .map_err(|e| PtError::Config(format!("tokio: {e}")))?;
 
     rt.block_on(async move {
-        let mut connected = pt_core::connect(opts).await?;
+        let connected = pt_core::connect(opts).await?;
         if let Some(note) = &connected.host_key.note {
             eprintln!(
                 "Warning: Permanently added '{}' ({}) to known hosts [{}].",
@@ -197,7 +204,7 @@ fn execute(cli: &SftpCli) -> Result<()> {
                 note
             );
         }
-        let sftp = SftpClient::open(&mut connected.handle).await?;
+        let sftp = SftpClient::open(&connected.handle).await?;
         match &cli.cmd {
             Cmd::Ls { .. } => cmd_ls(&sftp, &remote_path).await,
             Cmd::Get { local, recursive, resume, atomic, .. } => {

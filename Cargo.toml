@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/pt-core", "crates/pt-term", "crates/pt-cli", "crates/pt-gui"]
+members = ["crates/pt-core", "crates/pt-term", "crates/pt-cli", "crates/pt-gui", "crates/pt-redact"]
 resolver = "2"
 
 [workspace.package]
@@ -21,6 +21,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 anyhow = "1"
 sha2 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+aes-gcm = "0.10"
+argon2 = "0.5"
+zeroize = "1"
+data-encoding = "2"
 base64 = "0.22"
 vte = "0.15"
 unicode-width = "0.2"
@@ -30,6 +36,10 @@ rpassword = "7"
 dirs = "6"
 eframe = "0.33"
 egui = "0.33"
+regex = "1"
+# Native file/folder pickers for SFTP upload/download. Disable the Linux
+# default features (xdg-portal/wayland) — the Windows backend is cfg-gated.
+rfd = { version = "0.17", default-features = false }
 
 # 体积优化：不影响功能，仅在 release 生效
 [profile.release]

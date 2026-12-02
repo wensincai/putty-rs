@@ -14,9 +14,12 @@ pt-term = { path = "../pt-term" }
 arboard = "3"
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 tokio = { workspace = true }
+russh = { workspace = true }
+rfd = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+base64 = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

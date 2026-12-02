@@ -16,8 +16,11 @@ use tokio::sync::mpsc;
 pub enum InputMsg {
     Data(Vec<u8>),
     Resize { cols: u16, rows: u16 },
-    /// Ctrl-D / half close.
+    /// Ctrl-D / half close: the remote may keep running after EOF.
     Eof,
+    /// Hard close from the front end. Unlike `Eof` this ends the pump at once,
+    /// so a deliberate disconnect is never mistaken for a dropped link.
+    Close,
 }
 
 /// What comes back.
@@ -100,10 +103,11 @@ where
                     Some(InputMsg::Resize { cols, rows }) => {
                         let _ = channel.window_change(cols as u32, rows as u32, 0, 0).await;
                     }
-                    Some(InputMsg::Eof) | None => {
+                    Some(InputMsg::Eof) => {
                         input_open = false;
                         let _ = channel.eof().await;
                     }
+                    Some(InputMsg::Close) | None => break,
                 }
             }
         }

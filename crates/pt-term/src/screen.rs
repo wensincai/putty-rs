@@ -217,6 +217,24 @@ impl Screen {
         &self.shell_token
     }
 
+    /// Prepare for a redial of the same tab. The scrollback and visible grid
+    /// are kept so the user can still read what happened before the drop;
+    /// everything tied to the dead connection is discarded (alt screen,
+    /// shell markers, pending terminal answers, partial escape sequences).
+    pub fn begin_reconnect(&mut self) {
+        // Let the parser restore the normal screen properly instead of
+        // clearing the grid ourselves; harmless when already on normal screen.
+        self.feed(b"\x1b[?1049l");
+        self.feed(b"\r\n--- reconnecting ---\r\n");
+        self.parser = vte::Parser::new();
+        self.shell_events.clear();
+        self.cwd = None;
+        self.prompt_ready_owned = false;
+        self.prompt_drawing = false;
+        self.command_running = false;
+        self.responses.clear();
+    }
+
     /// Events emitted since the last call.
     pub fn take_shell_events(&mut self) -> Vec<ShellEvent> {
         std::mem::take(&mut self.shell_events)
@@ -1277,5 +1295,24 @@ mod tests {
         assert!(s.modes().focus);
         feed(&mut s, "\x1b[?1004l");
         assert!(!s.modes().focus);
+    }
+
+    #[test]
+    fn begin_reconnect_keeps_scrollback_but_drops_shell_state() {
+        let mut s = Screen::new(20, 3, 50);
+        feed(&mut s, "line1\r\nline2\r\nline3\r\nline4\r\n");
+        feed(&mut s, "\x1b]7;file:///home/me/proj\x1b\\");
+        feed(&mut s, "\x1b]133;B\x07");
+        assert!(s.working_directory().is_some());
+        assert!(s.at_prompt());
+        let kept = s.scrollback_len();
+        assert!(kept > 0);
+
+        s.begin_reconnect();
+        assert!(s.scrollback_len() >= kept);
+        assert!(s.working_directory().is_none());
+        assert!(s.take_shell_events().is_empty());
+        assert!(!s.at_prompt());
+        assert!(s.dump().contains("reconnecting"));
     }
 }

@@ -13,16 +13,26 @@
 mod creds;
 mod scheme;
 mod schemes_data;
+mod sftp_ui;
 
 use eframe::egui;
 use pt_core::cmdhistory::{RecordContext, Store as CmdHistory};
 use pt_core::config::{Config, SessionProfile};
+use pt_core::reconnect::{restore_command, retryable_error, CloseReason, ReconnectPolicy};
 use pt_core::shell::{run_shell, InputMsg, ShellChunk, ShellOptions};
-use pt_core::{ConnectOptions, HostKeyPrompt, KeepaliveConfig};
+use pt_core::totp::{parse_secret, TotpAutofill};
+use pt_core::vault::{self, Field};
+use pt_core::{ConnectOptions, HostKeyPrompt, KeepaliveConfig, PtError};
 use pt_term::{Cell, Color, Screen, ShellEvent};
 use scheme::Scheme;
+use sftp_ui::{PickKind, SftpAction, SftpCmd, SftpEvent, SftpPanel, ViewMode};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use tokio::sync::mpsc::unbounded_channel;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::oneshot;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -35,24 +45,35 @@ fn main() -> eframe::Result<()> {
     eframe::run_native("pt-gui", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
-/// Events from an SSH task to the UI thread, tagged with the owning tab.
+/// Events from an SSH task to the UI thread, tagged with the owning tab and
+/// the connection generation. Events from an older attempt are ignored: a
+/// late `Output` or `Closed` must never mutate a freshly redialled tab.
 enum UiEvent {
-    Output { tab: u64, data: Vec<u8> },
-    Connected { tab: u64, fingerprint: String },
-    Closed { tab: u64, status: Option<u32> },
-    Failed { tab: u64, message: String },
+    Output { tab: u64, gen: u64, data: Vec<u8> },
+    Connected { tab: u64, gen: u64, fingerprint: String },
+    Closed { tab: u64, gen: u64, status: Option<u32>, reason: CloseReason },
+    Failed { tab: u64, gen: u64, message: String, retryable: bool, auth_failed: bool },
     HostKeyRequest {
         tab: u64,
+        gen: u64,
         request: HostKeyPrompt,
-        reply: Sender<bool>,
+        reply: oneshot::Sender<bool>,
     },
+    /// A result from the SFTP actor. `(tab, gen)` is checked before applying
+    /// it, exactly like terminal output, so a redialled tab never receives a
+    /// listing from the previous connection.
+    Sftp { tab: u64, gen: u64, ev: SftpEvent },
+    /// Result of a native file/folder picker. The dialog runs in a tokio task
+    /// so the UI thread never blocks on the Windows common dialog.
+    SftpPick { tab: u64, gen: u64, kind: PickKind, path: Option<PathBuf> },
 }
 
 /// Pending fingerprint confirmation shown to the user.
 struct HostKeyDialog {
     tab: u64,
+    gen: u64,
     request: HostKeyPrompt,
-    reply: Sender<bool>,
+    reply: oneshot::Sender<bool>,
 }
 
 /// Selection shape: PuTTY's normal flow selection, or the rectangular
@@ -85,6 +106,28 @@ struct Session {
     prompt_text: String,
     /// Ghost text accepted with Right or End.
     ghost: Option<String>,
+    /// Remote cwd from an owned OSC 7 / OSC 9;9 marker. Kept for status
+    /// display and for reconnect context restore; never touches the local fs.
+    cwd: Option<String>,
+    /// Everything needed to redial without asking the user again. Secrets
+    /// stay in memory only; the profile itself never contains passwords.
+    profile: SessionProfile,
+    password: Option<String>,
+    reconnect: ReconnectPolicy,
+    /// Incremented on every dial (including retries) to filter stale events.
+    gen: u64,
+    /// Set when the user explicitly disconnects, so the task can tell a
+    /// deliberate close from a dropped link.
+    closing: Arc<AtomicBool>,
+    /// Failed attempts in the current outage; drives exponential backoff.
+    reconnect_attempts: u32,
+    /// Deadline for the next automatic retry, driven by the egui repaint loop.
+    reconnect_at: Option<Instant>,
+    /// Send the saved `cd` once the new shell reaches a trusted prompt.
+    restore_on_prompt: bool,
+    /// Remote file browser state for this connection generation. The actor
+    /// lives in the SSH task; this panel only holds its command sender.
+    sftp: SftpPanel,
 }
 
 /// One terminal tab: a live (or failing) SSH session and its UI state.
@@ -95,6 +138,8 @@ struct Tab {
     title: String,
     status: String,
     session: Option<Session>,
+    /// Which view the central panel shows for this tab.
+    view: ViewMode,
 }
 
 struct Form {
@@ -105,10 +150,17 @@ struct Form {
     key: String,
     proxy: String,
     password: String,
+    /// TOTP seed (bare base32 or otpauth:// URI), stored as a secret.
+    totp: String,
     cols: u16,
     rows: u16,
     keepalive_secs: u64,
     keepalive_max: u32,
+    key_passphrase: String,
+    /// Must match the token emitted by the remote shell-integration snippet.
+    /// Empty accepts untagged OSC 133 markers (iTerm2 style).
+    shell_token: String,
+    auto_reconnect: bool,
     edit_index: Option<usize>,
 }
 
@@ -124,10 +176,14 @@ impl Default for Form {
             key: String::new(),
             proxy: String::new(),
             password: String::new(),
+            totp: String::new(),
             cols: 80,
             rows: 24,
             keepalive_secs: 30,
             keepalive_max: 3,
+            key_passphrase: String::new(),
+            shell_token: String::new(),
+            auto_reconnect: true,
             edit_index: None,
         }
     }
@@ -156,7 +212,20 @@ struct App {
     /// Per-host command history; passwords and pasted lines are never stored.
     history: CmdHistory,
     host_key_dialog: Option<HostKeyDialog>,
+    vault_dialog: Option<VaultDialog>,
     schemes: Vec<Scheme>,
+}
+
+/// Everything one SSH task needs to dial a tab. Grouping these avoids a
+/// long positional argument list and makes a retry a first-class operation.
+struct Dial {
+    tab: u64,
+    gen: u64,
+    profile: SessionProfile,
+    password: Option<String>,
+    closing: Arc<AtomicBool>,
+    input: UnboundedReceiver<InputMsg>,
+    ctx: egui::Context,
 }
 
 /// Password asked at connect time; only persisted to the OS credential store
@@ -167,12 +236,32 @@ struct PwDialog {
     remember: bool,
 }
 
+/// All fields for every vault operation live in one dialog to keep the UI
+/// state simple; only the ones relevant to the current state are shown.
+#[derive(Default)]
+struct VaultDialog {
+    master: String,
+    confirm: String,
+    old: String,
+    new: String,
+    remember: bool,
+    message: String,
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut style = (*cc.egui_ctx.style()).clone();
         style.visuals = egui::Visuals::dark();
         cc.egui_ctx.set_style(style);
         let cfg = Config::load().unwrap_or_default();
+        let mut startup_status = String::new();
+        match vault::init(creds::vault_dek_load()) {
+            Ok(st) if st.enabled && !st.unlocked => {
+                startup_status = "Vault is locked — open Vault to unlock it before connecting.".into();
+            }
+            Err(e) => startup_status = format!("vault: {e}"),
+            _ => {}
+        }
         let history_path = Config::path()
             .map(|p| p.with_file_name("command_history.json"))
             .unwrap_or_else(|_| std::path::PathBuf::from("command_history.json"));
@@ -194,27 +283,32 @@ impl App {
             evt_rx,
             form: Form::default(),
             show_form: false,
-            status: String::new(),
+            status: startup_status,
             theme_dark: true,
             pw_dialog: None,
             stored_pw_target: None,
             history,
             host_key_dialog: None,
+            vault_dialog: None,
             schemes,
         }
     }
 
-    fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
-        self.tabs.iter_mut().find(|t| t.id == id)
-    }
-
-    /// Close a tab: tell the shell we are leaving (Eof), drop it, and focus
-    /// the nearest remaining tab.
+    /// Close a tab: hard-close the shell, cancel any pending retry, drop the
+    /// tab and focus the nearest remaining one.
     fn close_tab(&mut self, id: u64) {
-        if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
-            if let Some(s) = &t.session {
-                let _ = s.input.send(InputMsg::Eof);
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            if let Some(s) = &mut t.session {
+                s.closing.store(true, Ordering::SeqCst);
+                s.reconnect_at = None;
+                // Tell the SFTP actor to stop and drop its command sender;
+                // stale results would otherwise race a possible redial.
+                s.sftp.reset_connection();
+                let _ = s.input.send(InputMsg::Close);
             }
+        }
+        if self.host_key_dialog.as_ref().is_some_and(|d| d.tab == id) {
+            self.host_key_dialog = None;
         }
         self.tabs.retain(|t| t.id != id);
         if self.active_tab == Some(id) {
@@ -225,9 +319,14 @@ impl App {
     /// Connect straight away when a key is configured or a remembered password
     /// exists in the OS credential store; otherwise ask for one.
     fn start_connect(&mut self, profile: SessionProfile, ctx: egui::Context) {
+        if vault::is_enabled() && !vault::status().unlocked {
+            self.status = "Vault is locked — unlock it from the Vault window first.".into();
+            self.vault_dialog = Some(VaultDialog::default());
+            return;
+        }
         if profile.auth.key_path.is_some() {
             self.connect(profile, None, ctx);
-        } else if let Some(pw) = creds::get(&profile.target()) {
+        } else if let Some(pw) = creds::get(Field::Password, creds::login_account(&profile.target())) {
             self.connect_stored(profile, pw, ctx);
         } else {
             self.pw_dialog = Some(PwDialog {
@@ -246,7 +345,7 @@ impl App {
         if pw.is_empty() {
             self.start_connect(profile, ctx);
         } else {
-            if let Err(e) = creds::set(&profile.target(), &pw) {
+            if let Err(e) = creds::set(Field::Password, creds::login_account(&profile.target()), &pw) {
                 self.status = format!("cannot remember password: {e}");
             }
             self.connect(profile, Some(pw), ctx);
@@ -259,23 +358,31 @@ impl App {
     }
 
     fn connect(&mut self, profile: SessionProfile, password: Option<String>, ctx: egui::Context) {
+        let target = profile.target();
+        let policy = profile.reconnect.unwrap_or_default();
         let cols = profile.terminal.cols;
         let rows = profile.terminal.rows;
-        let (itx, irx) = unbounded_channel::<InputMsg>();
+        // A sender is needed before the task exists; `start_session` replaces
+        // it with the receiver that actually belongs to the first dial.
+        let (itx, _irx) = unbounded_channel::<InputMsg>();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
+        let mut screen = Screen::new(cols, rows, profile.terminal.scrollback);
+        if let Some(token) = profile.shell_token.clone() {
+            screen.set_shell_token(token);
+        }
         self.tabs.push(Tab {
             id,
-            title: profile.target(),
-            status: format!("connecting to {}…", profile.target()),
+            title: target.clone(),
+            status: format!("connecting to {target}…"),
             session: Some(Session {
-                screen: Screen::new(cols, rows, profile.terminal.scrollback),
+                screen,
                 input: itx,
                 connected: false,
                 error: None,
                 scroll: 0,
-            selection: None,
-            drag_anchor: None,
+                selection: None,
+                drag_anchor: None,
                 fingerprint: String::new(),
                 last_mouse: None,
                 stored_pw_target: self.stored_pw_target.take(),
@@ -283,10 +390,124 @@ impl App {
                 prompt_col: 0,
                 prompt_text: String::new(),
                 ghost: None,
+                cwd: None,
+                profile,
+                password,
+                reconnect: policy,
+                gen: 0,
+                closing: Arc::new(AtomicBool::new(false)),
+                reconnect_attempts: 0,
+                reconnect_at: None,
+                restore_on_prompt: false,
+                sftp: SftpPanel::default(),
             }),
+            view: ViewMode::Terminal,
         });
         self.active_tab = Some(id);
+        self.start_session(id, ctx);
+    }
 
+    /// Dial an existing tab once. Secrets are re-read here on every attempt:
+    /// the vault may have been unlocked since the previous failure, and a
+    /// rejected password must not be reused blindly.
+    fn start_session(&mut self, id: u64, ctx: egui::Context) {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        let Some(s) = t.session.as_mut() else { return };
+        s.gen = s.gen.wrapping_add(1);
+        s.closing.store(false, Ordering::SeqCst);
+        s.reconnect_at = None;
+        s.connected = false;
+        s.error = None;
+        s.restore_on_prompt = false;
+        // A new connection generation gets a new SFTP actor; the old channel
+        // is closed and its results are filtered out by `gen` anyway.
+        s.sftp.reset_connection();
+        s.prompt_row = None;
+        s.prompt_col = 0;
+        s.prompt_text.clear();
+        s.ghost = None;
+        let (itx, irx) = unbounded_channel::<InputMsg>();
+        s.input = itx;
+        let gen = s.gen;
+        let profile = s.profile.clone();
+        let password = s.password.clone();
+        let closing = Arc::clone(&s.closing);
+        self.spawn_session(Dial {
+            tab: id,
+            gen,
+            profile,
+            password,
+            closing,
+            input: irx,
+            ctx,
+        });
+    }
+
+    /// Redial a disconnected tab, preserving its screen and scrollback.
+    fn reconnect_tab(&mut self, id: u64, ctx: egui::Context) {
+        {
+            let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+            let Some(s) = t.session.as_mut() else { return };
+            if s.connected {
+                return;
+            }
+            // A manual reconnect cancels the pending automatic retry.
+            s.reconnect_at = None;
+            s.screen.begin_reconnect();
+            s.scroll = 0;
+            s.selection = None;
+            s.drag_anchor = None;
+            let title = t.title.clone();
+            t.status = format!("reconnecting to {title}…");
+        }
+        self.start_session(id, ctx);
+    }
+
+    /// Retry whose deadline has elapsed. Driven by the egui paint loop so no
+    /// extra timer thread is needed; `request_repaint_after` wakes the UI.
+    fn poll_reconnects(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let due: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                let s = t.session.as_ref()?;
+                matches!(s.reconnect_at, Some(at) if at <= now).then_some(t.id)
+            })
+            .collect();
+        for id in due {
+            self.reconnect_tab(id, ctx.clone());
+        }
+    }
+
+    fn spawn_session(&mut self, dial: Dial) {
+        let Dial { tab: id, gen, profile, password, closing, input: irx, ctx } = dial;
+        let target = profile.target();
+        let mut profile = profile;
+        // sessions.json is plaintext: refill secrets from the OS store here
+        // instead of ever serialising them into a session profile.
+        if let Some(proxy) = &mut profile.proxy {
+            if proxy.pass.is_none() {
+                proxy.pass = creds::get(Field::Password, &creds::proxy_account(&target));
+            }
+        }
+        let key_passphrase = creds::get(Field::Passphrase, &creds::key_account(&target));
+        // The seed never leaves the back end: it is read from the vault (or
+        // credential store), parsed here, and handed to SSH as an Arc shared
+        // by every keyboard-interactive round. A fresh instance per attempt
+        // matters: a rejected auto-submission disables TOTP irreversibly.
+        let totp = creds::get(Field::Totp, &creds::totp_account(&target)).and_then(|seed| {
+            match parse_secret(&seed) {
+                Ok(cfg) => Some(Arc::new(TotpAutofill::new(cfg))),
+                Err(e) => {
+                    tracing::warn!(error = %e, "TOTP seed is invalid; ignoring it for this connection");
+                    None
+                }
+            }
+        });
+
+        let cols = profile.terminal.cols;
+        let rows = profile.terminal.rows;
         let evt = self.evt_tx.clone();
         let evt_prompt = self.evt_tx.clone();
         let ctx_prompt = ctx.clone();
@@ -300,54 +521,115 @@ impl App {
         self.rt.spawn(async move {
             let mut opts = ConnectOptions::new(profile);
             opts.password = password;
+            opts.key_passphrase = key_passphrase;
+            opts.totp = totp;
             opts.keepalive = keepalive;
-            opts.host_key_prompt = Some(std::sync::Arc::new(move |req: &HostKeyPrompt| {
-                let (tx, rx) = channel();
+            opts.host_key_prompt = Some(Arc::new(move |req: HostKeyPrompt| {
+                let (tx, rx) = oneshot::channel();
                 if evt_prompt
-                    .send(UiEvent::HostKeyRequest {
-                        tab: id,
-                        request: req.clone(),
-                        reply: tx,
-                    })
+                    .send(UiEvent::HostKeyRequest { tab: id, gen, request: req, reply: tx })
                     .is_err()
                 {
-                    return false;
+                    return Box::pin(async { false });
                 }
                 ctx_prompt.request_repaint();
-                rx.recv().unwrap_or(false)
+                // Suspend the SSH task instead of blocking a tokio worker:
+                // the UI thread sends the answer when the modal is dismissed.
+                Box::pin(async move { rx.await.unwrap_or(false) })
             }));
             let result = async {
                 let connected = pt_core::connect(opts).await?;
                 let _ = evt.send(UiEvent::Connected {
                     tab: id,
+                    gen,
                     fingerprint: connected.host_key.fingerprint.clone(),
                 });
                 ctx2.request_repaint();
-                let handle = std::sync::Arc::new(connected.handle);
+                let handle = Arc::new(connected.handle);
                 let shell_opts = ShellOptions {
                     term,
                     cols: cols.max(1),
                     rows: rows.max(1),
                     want_pty: true,
                 };
+
+                // One SFTP command channel per connection generation. The GUI
+                // only ever holds the sender; the `Arc<Handle>` stays here in
+                // the connection owner and is shared with the shell task.
+                // Opening a subsystem needs `&Handle`, so no mutex is needed.
+                let (sftp_tx, sftp_rx) = unbounded_channel::<SftpCmd>();
+                let cancel = Arc::new(sftp_ui::CancelFlag::default());
+                let emit: sftp_ui::Emit = Arc::new({
+                    let evt = evt.clone();
+                    let ctx = ctx2.clone();
+                    move |ev: SftpEvent| {
+                        let _ = evt.send(UiEvent::Sftp { tab: id, gen, ev });
+                        ctx.request_repaint();
+                    }
+                });
+                let _ = evt.send(UiEvent::Sftp {
+                    tab: id,
+                    gen,
+                    ev: SftpEvent::Ready {
+                        tx: sftp_tx.clone(),
+                        cancel: Arc::clone(&cancel),
+                    },
+                });
+                ctx2.request_repaint();
+                drop(sftp_tx); // the GUI now owns the only sender
+
+                // The shell owns the connection lifetime; when it finishes the
+                // actor is told to stop so `join!` cannot wait forever on an
+                // idle command channel.
+                let (shell_done_tx, shell_done_rx) = oneshot::channel::<()>();
+                let sftp_fut = sftp_ui::run_sftp_actor(
+                    Arc::clone(&handle),
+                    sftp_rx,
+                    shell_done_rx,
+                    cancel,
+                    Arc::clone(&emit),
+                );
                 let evt_out = evt.clone();
                 let ctx_out = ctx2.clone();
-                run_shell(&handle, &shell_opts, irx, move |chunk| {
-                    let bytes = match chunk {
-                        ShellChunk::Stdout(d) | ShellChunk::Stderr(d) => d,
-                    };
-                    let _ = evt_out.send(UiEvent::Output { tab: id, data: bytes });
-                    ctx_out.request_repaint();
-                })
-                .await
+                let shell_fut = async move {
+                    let r = run_shell(&handle, &shell_opts, irx, move |chunk| {
+                        let bytes = match chunk {
+                            ShellChunk::Stdout(d) | ShellChunk::Stderr(d) => d,
+                        };
+                        let _ = evt_out.send(UiEvent::Output { tab: id, gen, data: bytes });
+                        ctx_out.request_repaint();
+                    })
+                    .await;
+                    let _ = shell_done_tx.send(());
+                    r
+                };
+                let (shell_result, _) = tokio::join!(shell_fut, sftp_fut);
+                shell_result
             }
             .await;
             match result {
                 Ok(status) => {
-                    let _ = evt.send(UiEvent::Closed { tab: id, status });
+                    // A remote `exit` is a normal ending; only an unexpected
+                    // channel close without an exit status is a dropped link.
+                    let reason = if closing.load(Ordering::SeqCst) {
+                        CloseReason::User
+                    } else if status.is_some() {
+                        CloseReason::RemoteExit
+                    } else {
+                        CloseReason::Lost
+                    };
+                    let _ = evt.send(UiEvent::Closed { tab: id, gen, status, reason });
                 }
                 Err(e) => {
-                    let _ = evt.send(UiEvent::Failed { tab: id, message: e.to_string() });
+                    let retryable = retryable_error(&e);
+                    let auth_failed = matches!(&e, PtError::Auth(_));
+                    let _ = evt.send(UiEvent::Failed {
+                        tab: id,
+                        gen,
+                        message: e.to_string(),
+                        retryable,
+                        auth_failed,
+                    });
                 }
             }
             ctx2.request_repaint();
@@ -357,11 +639,14 @@ impl App {
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.evt_rx.try_recv() {
             match ev {
-                UiEvent::Output { tab, data } => {
+                UiEvent::Output { tab, gen, data } => {
                     // Owned strings are collected here and applied to the
                     // history store after the tab borrow ends.
                     let mut pending: Vec<(String, String, String, bool)> = Vec::new();
-                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    let mut restored: Option<String> = None;
+                    if let Some(t) = self.tabs.iter_mut().find(|t| {
+                        t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
+                    }) {
                         if let Some(s) = &mut t.session {
                             s.screen.feed(&data);
                             for r in s.screen.take_responses() {
@@ -369,12 +654,30 @@ impl App {
                             }
                             for ev in s.screen.take_shell_events() {
                                 match ev {
-                                    ShellEvent::PromptStart { .. } | ShellEvent::PromptReady { .. } => {
+                                    ShellEvent::PromptStart { .. } => {
                                         let c = s.screen.cursor();
                                         s.prompt_row = Some(c.row);
                                         s.prompt_col = c.col;
                                         s.prompt_text = s.screen.line_text(c.row);
                                         s.ghost = None;
+                                    }
+                                    ShellEvent::PromptReady { owned } => {
+                                        let c = s.screen.cursor();
+                                        s.prompt_row = Some(c.row);
+                                        s.prompt_col = c.col;
+                                        s.prompt_text = s.screen.line_text(c.row);
+                                        s.ghost = None;
+                                        // Restore the last known directory only
+                                        // at a trusted prompt of the new shell.
+                                        if owned && s.restore_on_prompt {
+                                            s.restore_on_prompt = false;
+                                            if let Some(cmd) =
+                                                s.cwd.as_deref().and_then(restore_command)
+                                            {
+                                                let _ = s.input.send(InputMsg::Data(cmd.into_bytes()));
+                                                restored = s.cwd.clone();
+                                            }
+                                        }
                                     }
                                     ShellEvent::CommandStart { owned } => {
                                         if let Some(row) = s.prompt_row.take() {
@@ -393,9 +696,21 @@ impl App {
                                         s.ghost = None;
                                     }
                                     ShellEvent::CommandFinished { .. } => s.ghost = None,
-                                    ShellEvent::CwdChanged { .. } => {}
+                                    ShellEvent::CwdChanged { cwd, owned } => {
+                                        // Only trust a marker carrying our token
+                                        // (or an untagged one when no token is set).
+                                        // `Cwd` is data: nothing touches the fs.
+                                        if owned {
+                                            let title = t.title.clone();
+                                            s.cwd = Some(cwd.path.clone());
+                                            t.status = format!("{title} — cwd: {}", cwd.path);
+                                        }
+                                    }
                                 }
                             }
+                        }
+                        if let Some(dir) = restored {
+                            t.status = format!("{} — restored cwd: {dir}", t.title);
                         }
                     }
                     for (host, command, prompt, owned) in pending {
@@ -409,58 +724,249 @@ impl App {
                         self.history.record(&command, &ctx);
                     }
                 }
-                UiEvent::Connected { tab, fingerprint } => {
-                    if let Some(t) = self.tab_mut(tab) {
+                UiEvent::Connected { tab, gen, fingerprint } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| {
+                        t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
+                    }) {
                         t.status = format!("connected ({fingerprint})");
                         if let Some(s) = &mut t.session {
                             s.connected = true;
                             s.fingerprint = fingerprint;
+                            s.reconnect_attempts = 0;
+                            // On a redial the saved cwd is injected once the
+                            // new shell signals a trusted prompt.
+                            s.restore_on_prompt = s.gen > 1 && s.cwd.is_some();
                         }
                     }
                 }
-                UiEvent::Closed { tab, status } => {
-                    tracing::info!(status = ?status, "session closed");
-                    // The remote shell exited (exit/logout, or the connection
-                    // dropped after the session was up): the tab has nothing
-                    // left to show, so close it. Authentication and connection
-                    // failures arrive as Failed instead and keep the tab so
-                    // the user can read the error.
-                    self.tabs.retain(|t| t.id != tab);
-                    if self.active_tab == Some(tab) {
-                        self.active_tab = self.tabs.last().map(|t| t.id);
+                UiEvent::Closed { tab, gen, status, reason } => {
+                    tracing::info!(?status, ?reason, "session closed");
+                    let idx = self.tabs.iter().position(|t| {
+                        t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
+                    });
+                    let Some(idx) = idx else { continue };
+                    if reason != CloseReason::Lost {
+                        // Explicit close and remote `exit` are deliberate: the
+                        // tab has nothing left to show.
+                        self.tabs.remove(idx);
+                        if self.active_tab == Some(tab) {
+                            self.active_tab = self.tabs.last().map(|t| t.id);
+                        }
+                        continue;
                     }
-                }
-                UiEvent::HostKeyRequest { tab, request, reply } => {
-                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
-                        t.status = format!("confirm host key for {}", t.title);
-                    }
-                    self.host_key_dialog = Some(HostKeyDialog { tab, request, reply });
-                    ctx.request_repaint();
-                }
-                UiEvent::Failed { tab, message } => {
-                    let Some(t) = self.tab_mut(tab) else {
-                        continue; // tab already closed by the user
+                    // Unexpected loss: keep the tab and its scrollback, and
+                    // schedule a retry with exponential backoff.
+                    let t = &mut self.tabs[idx];
+                    let Some(s) = t.session.as_mut() else { continue };
+                    s.connected = false;
+                    s.error = None;
+                    let policy = s.reconnect;
+                    let attempts = s.reconnect_attempts;
+                    let next = attempts + 1;
+                    let (retry, delay, at) = if policy.should_reconnect(CloseReason::Lost, attempts) {
+                        let d = policy.delay(next);
+                        (true, d, Some(Instant::now() + d))
+                    } else {
+                        (false, Duration::ZERO, None)
                     };
-                    if let Some(s) = &mut t.session {
+                    s.reconnect_attempts = next;
+                    s.reconnect_at = at;
+                    let title = t.title.clone();
+                    t.status = if retry {
+                        format!(
+                            "connection lost — retry {next}/{} in {}s",
+                            policy.max_attempts,
+                            delay.as_secs()
+                        )
+                    } else {
+                        format!("connection lost ({title}) — click Reconnect to try again")
+                    };
+                    if retry {
+                        ctx.request_repaint_after(delay);
+                    }
+                }
+                UiEvent::HostKeyRequest { tab, gen, request, reply } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| {
+                        t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
+                    }) {
+                        t.status = format!("confirm host key for {}", t.title);
+                        self.host_key_dialog = Some(HostKeyDialog { tab, gen, request, reply });
+                        ctx.request_repaint();
+                    } else {
+                        // Tab gone or redialled: drop the answer so the SSH
+                        // task unblocks instead of waiting for a stale modal.
+                        drop(reply);
+                    }
+                }
+                UiEvent::Failed { tab, gen, message, retryable, auth_failed } => {
+                    let idx = self.tabs.iter().position(|t| {
+                        t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
+                    });
+                    let Some(idx) = idx else { continue };
+                    let t = &mut self.tabs[idx];
+                    let (retry, delay, stale_pw) = {
+                        let Some(s) = t.session.as_mut() else { continue };
                         s.connected = false;
                         s.error = Some(message.clone());
-                        // A remembered password that the server rejected is
-                        // now stale: drop it so the next ▶ asks for a fresh
-                        // one instead of silently failing forever.
-                        if let Some(target) = s.stored_pw_target.take() {
-                            creds::delete(&target);
-                            t.status = format!(
-                                "error: {message} — the remembered password was rejected and cleared; click ▶ to re-enter"
-                            );
+                        // Only a rejected *password* is stale. A host-key
+                        // mismatch or a network drop says nothing about it.
+                        let stale = if auth_failed { s.stored_pw_target.take() } else { None };
+                        let policy = s.reconnect;
+                        let attempts = s.reconnect_attempts;
+                        let next = attempts + 1;
+                        if retryable && policy.should_reconnect(CloseReason::Lost, attempts) {
+                            let d = policy.delay(next);
+                            s.reconnect_attempts = next;
+                            s.reconnect_at = Some(Instant::now() + d);
+                            (true, d, stale)
                         } else {
-                            t.status = format!("error: {message}");
+                            s.reconnect_at = None;
+                            (false, Duration::ZERO, stale)
                         }
+                    };
+                    t.status = if let Some(target) = stale_pw {
+                        creds::delete(Field::Password, creds::login_account(&target));
+                        format!(
+                            "error: {message} — the remembered password was rejected and cleared; click Reconnect to re-enter"
+                        )
+                    } else if retry {
+                        format!(
+                            "error: {message} — retry {}/{} in {}s",
+                            t.session.as_ref().map(|s| s.reconnect_attempts).unwrap_or(0),
+                            t.session.as_ref().map(|s| s.reconnect.max_attempts).unwrap_or(0),
+                            delay.as_secs()
+                        )
                     } else {
-                        t.status = format!("error: {message}");
+                        format!("error: {message} — click Reconnect to try again")
+                    };
+                    if retry {
+                        ctx.request_repaint_after(delay);
+                    }
+                }
+                UiEvent::Sftp { tab, gen, ev } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| {
+                        t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
+                    }) {
+                        if let Some(s) = &mut t.session {
+                            s.sftp.apply(ev);
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                UiEvent::SftpPick { tab, gen, kind, path } => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| {
+                        t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
+                    }) {
+                        if let (Some(s), Some(p)) = (&mut t.session, path) {
+                            let text = p.to_string_lossy().into_owned();
+                            match kind {
+                                PickKind::Upload => s.sftp.upload_path = text,
+                                PickKind::LocalDir => s.sftp.local_dir = text,
+                            }
+                        }
+                        ctx.request_repaint();
                     }
                 }
             }
         }
+    }
+
+    /// Turn drawing intents into SFTP commands. Native file dialogs are the
+    /// only actions that need the runtime, so they are collected and launched
+    /// after the tab borrow is released.
+    fn handle_sftp_actions(&mut self, tab: u64, actions: Vec<SftpAction>, ctx: &egui::Context) {
+        let mut picks = Vec::new();
+        let gen = {
+            let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else { return };
+            let Some(s) = t.session.as_mut() else { return };
+            let gen = s.gen;
+            let p = &mut s.sftp;
+            for a in actions {
+                match a {
+                    SftpAction::List(path) => p.request_list(path),
+                    SftpAction::Home => p.send(SftpCmd::Home),
+                    SftpAction::Up => {
+                        let path = sftp_ui::parent_remote(&p.cwd);
+                        p.request_list(path);
+                    }
+                    SftpAction::Refresh => {
+                        let path = p.cwd.clone();
+                        p.request_list(path);
+                    }
+                    SftpAction::Download { remote, local } => {
+                        let op = p.next_op();
+                        p.add_transfer(op, format!("get {remote}"));
+                        p.send(SftpCmd::Download { op, remote, local, atomic: true });
+                    }
+                    SftpAction::Upload { local, remote } => {
+                        let op = p.next_op();
+                        p.add_transfer(op, format!("put {remote}"));
+                        p.send(SftpCmd::Upload { op, local, remote, atomic: true });
+                    }
+                    SftpAction::Mkdir(name) => {
+                        if let Some(n) = sftp_ui::safe_name(&name) {
+                            let path = sftp_ui::join_remote(&p.cwd, n);
+                            p.send(SftpCmd::Mkdir { path });
+                        }
+                    }
+                    SftpAction::Rename { from, to } => {
+                        if let (Some(f), Some(t)) =
+                            (sftp_ui::safe_name(&from), sftp_ui::safe_name(&to))
+                        {
+                            let from = sftp_ui::join_remote(&p.cwd, f);
+                            let to = sftp_ui::join_remote(&p.cwd, t);
+                            p.send(SftpCmd::Rename { from, to });
+                        }
+                    }
+                    SftpAction::Remove { path, recursive } => {
+                        if let Some(n) = sftp_ui::safe_name(&path) {
+                            let path = sftp_ui::join_remote(&p.cwd, n);
+                            p.send(SftpCmd::Remove { path, recursive });
+                        }
+                    }
+                    SftpAction::Cancel(op) => {
+                        // The flag is shared with the running transfer: flip
+                        // it directly instead of queueing behind a busy actor.
+                        // Ignore a stale button press for a finished transfer.
+                        let running = p
+                            .transfers
+                            .iter()
+                            .any(|t| t.id == op && matches!(t.state, sftp_ui::TransferState::Running));
+                        if running {
+                            if let Some(c) = &p.cancel {
+                                c.cancel(op);
+                            }
+                        }
+                    }
+                    SftpAction::Pick(kind) => picks.push(kind),
+                }
+            }
+            gen
+        };
+        for kind in picks {
+            self.pick_path(tab, gen, kind, ctx);
+        }
+    }
+
+    /// Run the native picker on a tokio task; the result returns as an event
+    /// tagged with `(tab, gen)` so a closed or redialled tab ignores it.
+    fn pick_path(&mut self, tab: u64, gen: u64, kind: PickKind, ctx: &egui::Context) {
+        let evt = self.evt_tx.clone();
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let picked = match kind {
+                PickKind::Upload => rfd::AsyncFileDialog::new()
+                    .pick_file()
+                    .await
+                    .map(|f| f.path().to_path_buf()),
+                PickKind::LocalDir => rfd::AsyncFileDialog::new()
+                    .pick_folder()
+                    .await
+                    .map(|f| f.path().to_path_buf()),
+            };
+            let _ = evt.send(UiEvent::SftpPick { tab, gen, kind, path: picked });
+            ctx.request_repaint();
+        });
     }
 
     fn save_form(&mut self) {
@@ -487,20 +993,48 @@ impl App {
         } else {
             Some(std::path::PathBuf::from(f.key.trim()))
         };
+        let target = p.target();
         p.proxy = if f.proxy.trim().is_empty() {
             None
         } else {
-            pt_core::ProxyConfig::parse(f.proxy.trim()).ok()
+            let mut px = pt_core::ProxyConfig::parse(f.proxy.trim()).ok();
+            if let Some(proxy) = px.as_mut() {
+                if let Some(pass) = proxy.pass.take() {
+                    if let Err(e) = creds::set(Field::Password, &creds::proxy_account(&target), &pass) {
+                        self.status = format!("cannot remember proxy password: {e}");
+                    }
+                }
+            }
+            px
         };
         p.terminal.cols = f.cols;
         p.terminal.rows = f.rows;
         p.keepalive_secs = Some(f.keepalive_secs);
         p.keepalive_max = Some(f.keepalive_max);
-        // A non-empty password field means "remember this password" — for
-        // both Save and Save & connect. Empty keeps whatever is stored.
+        p.shell_token = if f.shell_token.trim().is_empty() {
+            None
+        } else {
+            Some(f.shell_token.trim().to_string())
+        };
+        p.reconnect = Some(ReconnectPolicy {
+            enabled: f.auto_reconnect,
+            ..ReconnectPolicy::default()
+        });
+        // Non-empty secret fields mean "remember this". Empty keeps whatever
+        // is already in the credential store — never write them to the config.
         if !f.password.is_empty() {
-            if let Err(e) = creds::set(&p.target(), &f.password) {
+            if let Err(e) = creds::set(Field::Password, creds::login_account(&target), &f.password) {
                 self.status = format!("cannot remember password: {e}");
+            }
+        }
+        if !f.key_passphrase.is_empty() {
+            if let Err(e) = creds::set(Field::Passphrase, &creds::key_account(&target), &f.key_passphrase) {
+                self.status = format!("cannot remember key passphrase: {e}");
+            }
+        }
+        if !f.totp.is_empty() {
+            if let Err(e) = creds::set(Field::Totp, &creds::totp_account(&target), &f.totp) {
+                self.status = format!("cannot remember TOTP seed: {e}");
             }
         }
         match self.form.edit_index {
@@ -796,6 +1330,7 @@ fn key_bytes(key: egui::Key, mods: egui::Modifiers, app_cursor: bool) -> Option<
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_reconnects(ctx);
         self.drain_events(ctx);
         let status = self
             .active_tab
@@ -811,12 +1346,57 @@ impl eframe::App for App {
                     self.form = Form::default();
                     self.show_form = true;
                 }
+                let vault_label = match vault::status() {
+                    s if !s.enabled => "Vault…",
+                    s if s.unlocked => "Vault (open)",
+                    _ => "Vault (locked)",
+                };
+                if ui.button(vault_label).clicked() {
+                    self.vault_dialog = Some(VaultDialog::default());
+                }
+                let can_reconnect = self
+                    .active_tab
+                    .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+                    .and_then(|t| t.session.as_ref())
+                    .is_some_and(|s| !s.connected);
+                if ui
+                    .add_enabled(can_reconnect, egui::Button::new("Reconnect"))
+                    .clicked()
+                {
+                    if let Some(id) = self.active_tab {
+                        self.reconnect_tab(id, ctx.clone());
+                    }
+                }
                 if ui
                     .add_enabled(self.active_tab.is_some(), egui::Button::new("Disconnect"))
                     .clicked()
                 {
                     if let Some(id) = self.active_tab {
                         self.close_tab(id);
+                    }
+                }
+                let active = self
+                    .active_tab
+                    .and_then(|id| self.tabs.iter().find(|t| t.id == id));
+                let can_sftp = active
+                    .and_then(|t| t.session.as_ref())
+                    .is_some_and(|s| s.connected);
+                let in_sftp = active.is_some_and(|t| t.view == ViewMode::Sftp);
+                if ui
+                    .add_enabled(
+                        can_sftp || in_sftp,
+                        egui::Button::new(if in_sftp { "Terminal" } else { "SFTP" }),
+                    )
+                    .clicked()
+                {
+                    if let Some(id) = self.active_tab {
+                        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                            t.view = if t.view == ViewMode::Sftp {
+                                ViewMode::Terminal
+                            } else {
+                                ViewMode::Sftp
+                            };
+                        }
                     }
                 }
                 let mut dark = self.theme_dark;
@@ -969,6 +1549,7 @@ impl eframe::App for App {
                             .unwrap_or_default(),
                         proxy: s.proxy.as_ref().map(|p| p.label()).unwrap_or_default(),
                         password: String::new(),
+                        totp: String::new(),
                         cols: s.terminal.cols,
                         rows: s.terminal.rows,
                         keepalive_secs: s
@@ -977,13 +1558,19 @@ impl eframe::App for App {
                         keepalive_max: s
                             .keepalive_max
                             .unwrap_or(self.cfg.defaults.keepalive_max),
+                        key_passphrase: String::new(),
+                        shell_token: s.shell_token.clone().unwrap_or_default(),
+                        auto_reconnect: s.reconnect.map(|p| p.enabled).unwrap_or(true),
                         edit_index: Some(i),
                     };
                     self.show_form = true;
                 }
                 if let Some(i) = delete_idx {
                     let t = self.cfg.sessions[i].target();
-                    creds::delete(&t);
+                    creds::delete(Field::Password, creds::login_account(&t));
+                    creds::delete(Field::Password, &creds::proxy_account(&t));
+                    creds::delete(Field::Passphrase, &creds::key_account(&t));
+                    creds::delete(Field::Totp, &creds::totp_account(&t));
                     self.cfg.sessions.remove(i);
                     let _ = self.cfg.save();
                 }
@@ -998,6 +1585,7 @@ impl eframe::App for App {
                 );
             });
 
+        let mut pending_sftp: Option<(u64, Vec<SftpAction>)> = None;
         egui::CentralPanel::default().show(ctx, |ui| {
             let Some(idx) = self
                 .active_tab
@@ -1015,8 +1603,20 @@ impl eframe::App for App {
             });
             let tab = &mut self.tabs[idx];
             let host = tab.title.clone();
+            let view = tab.view;
+            let tab_id = tab.id;
             match &mut tab.session {
-                Some(sess) => draw_terminal(sess, &host, font_size, ui, history, active_scheme),
+                Some(sess) => match view {
+                    ViewMode::Terminal => {
+                        draw_terminal(sess, &host, font_size, ui, history, active_scheme)
+                    }
+                    ViewMode::Sftp => {
+                        let actions = sftp_ui::draw_sftp(ui, &mut sess.sftp);
+                        if !actions.is_empty() {
+                            pending_sftp = Some((tab_id, actions));
+                        }
+                    }
+                },
                 None => {
                     ui.centered_and_justified(|ui| {
                         ui.label(&tab.status);
@@ -1024,6 +1624,9 @@ impl eframe::App for App {
                 }
             }
         });
+        if let Some((id, actions)) = pending_sftp {
+            self.handle_sftp_actions(id, actions, ctx);
+        }
 
         if self.show_form {
             let mut open = self.show_form;
@@ -1058,6 +1661,32 @@ impl eframe::App for App {
                                 egui::TextEdit::singleline(&mut self.form.password).password(true),
                             );
                             ui.end_row();
+                            ui.label("Key passphrase");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.key_passphrase)
+                                    .password(true),
+                            );
+                            ui.end_row();
+                            ui.label("TOTP seed");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut self.form.totp).password(true));
+                                ui.label(
+                                    egui::RichText::new("(base32 or otpauth:// URI)")
+                                        .small()
+                                        .weak(),
+                                );
+                            });
+                            ui.end_row();
+                            ui.label("Shell token");
+                            ui.horizontal(|ui| {
+                                ui.text_edit_singleline(&mut self.form.shell_token);
+                                ui.label(
+                                    egui::RichText::new("(only if remote shell sends it)")
+                                        .small()
+                                        .weak(),
+                                );
+                            });
+                            ui.end_row();
                             ui.label("Size");
                             ui.horizontal(|ui| {
                                 ui.add(egui::DragValue::new(&mut self.form.cols).range(20..=400));
@@ -1074,6 +1703,12 @@ impl eframe::App for App {
                             ui.label("Keepalive max misses");
                             ui.add(
                                 egui::DragValue::new(&mut self.form.keepalive_max).range(1..=20),
+                            );
+                            ui.end_row();
+                            ui.label("Auto reconnect");
+                            ui.checkbox(
+                                &mut self.form.auto_reconnect,
+                                "Retry a dropped link (2s → 60s, max 10)",
                             );
                             ui.end_row();
                         });
@@ -1138,7 +1773,7 @@ impl eframe::App for App {
                     let pw = if d.text.is_empty() { None } else { Some(d.text) };
                     if let Some(p) = &pw {
                         if d.remember {
-                            match creds::set(&d.profile.target(), p) {
+                            match creds::set(Field::Password, creds::login_account(&d.profile.target()), p) {
                                 Ok(()) => self.stored_pw_target = None,
                                 Err(e) => {
                                     self.status = format!("cannot remember password: {e}");
@@ -1153,8 +1788,168 @@ impl eframe::App for App {
             }
         }
 
-        // Host-key confirmation: the SSH task is blocked on this answer, but
-        // the UI thread keeps repainting, so the modal stays responsive.
+        // Master-password vault. All operations are synchronous file/Argon2
+        // work; the dialog runs on the UI thread only while the user clicks,
+        // and no SSH task is waiting on it.
+        if self.vault_dialog.is_some() {
+            let mut open = true;
+            let mut action: Option<&'static str> = None;
+            if let Some(d) = &mut self.vault_dialog {
+                let st = vault::status();
+                egui::Window::new("Vault")
+                    .open(&mut open)
+                    .default_width(430.0)
+                    .show(ctx, |ui| {
+                        ui.label(format!(
+                            "Status: {}",
+                            if !st.enabled {
+                                "not enabled"
+                            } else if st.unlocked {
+                                "unlocked"
+                            } else {
+                                "locked"
+                            }
+                        ));
+                        ui.separator();
+                        if !st.enabled {
+                            ui.label(
+                                "Encrypt every saved secret with a master password. The data \
+                                 then lives beside sessions.json and can be copied to another \
+                                 machine and opened with the same password.",
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "There is no recovery if the master password is lost.",
+                                )
+                                .strong(),
+                            );
+                            ui.label("Master password");
+                            ui.add(egui::TextEdit::singleline(&mut d.master).password(true));
+                            ui.label("Confirm master password");
+                            ui.add(egui::TextEdit::singleline(&mut d.confirm).password(true));
+                            if ui.button("Enable vault").clicked() {
+                                action = Some("enable");
+                            }
+                        } else if !st.unlocked {
+                            ui.label("Enter the master password to read saved credentials.");
+                            ui.add(egui::TextEdit::singleline(&mut d.master).password(true));
+                            if ui.button("Unlock").clicked() {
+                                action = Some("unlock");
+                            }
+                        } else {
+                            if ui.button("Lock now").clicked() {
+                                action = Some("lock");
+                            }
+                            ui.separator();
+                            ui.label("Current password");
+                            ui.add(egui::TextEdit::singleline(&mut d.old).password(true));
+                            ui.label("New password");
+                            ui.add(egui::TextEdit::singleline(&mut d.new).password(true));
+                            if ui.button("Change master password").clicked() {
+                                action = Some("change");
+                            }
+                        }
+                        if st.enabled {
+                            ui.separator();
+                            ui.checkbox(
+                                &mut d.remember,
+                                "Remember this vault on this machine",
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Stores the vault key in the OS credential store: anyone \
+                                     who can read it has every secret. Off by default.",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Apply").clicked() {
+                                    action = Some("remember");
+                                }
+                                if ui.button("Forget").clicked() {
+                                    action = Some("forget");
+                                }
+                            });
+                        }
+                        if !d.message.is_empty() {
+                            ui.separator();
+                            ui.label(&d.message);
+                        }
+                    });
+            }
+            if !open {
+                self.vault_dialog = None;
+            }
+            if let Some(action) = action {
+                let (master, confirm, old, new, remember) = self
+                    .vault_dialog
+                    .as_ref()
+                    .map(|d| {
+                        (
+                            d.master.clone(),
+                            d.confirm.clone(),
+                            d.old.clone(),
+                            d.new.clone(),
+                            d.remember,
+                        )
+                    })
+                    .unwrap_or_default();
+                let result: Result<String, String> = match action {
+                    "enable" => {
+                        if master.is_empty() || master != confirm {
+                            Err("master passwords must match and cannot be empty".into())
+                        } else {
+                            vault::enable(&master).and_then(|_| {
+                                let targets: Vec<String> =
+                                    self.cfg.sessions.iter().map(|p| p.target()).collect();
+                                let n = creds::migrate_to_vault(&targets)?;
+                                if remember {
+                                    if let Some(k) = vault::dek() {
+                                        creds::vault_dek_save(k)?;
+                                    }
+                                }
+                                Ok(format!("vault enabled; migrated {n} stored secret(s)"))
+                            })
+                        }
+                    }
+                    "unlock" => vault::unlock(&master).map(|()| "vault unlocked".into()),
+                    "lock" => {
+                        vault::lock();
+                        Ok("vault locked".into())
+                    }
+                    "change" => vault::change_master(&old, &new)
+                        .map(|()| "master password changed".into()),
+                    "remember" => match vault::dek() {
+                        Some(k) => creds::vault_dek_save(k)
+                            .map(|()| "this machine will unlock the vault automatically".into()),
+                        None => Err("unlock the vault first".into()),
+                    },
+                    "forget" => {
+                        creds::vault_dek_forget();
+                        Ok("this machine no longer remembers the vault".into())
+                    }
+                    _ => unreachable!(),
+                };
+                self.status = match &result {
+                    Ok(m) => m.clone(),
+                    Err(e) => e.clone(),
+                };
+                if let Some(d) = &mut self.vault_dialog {
+                    d.message = match result {
+                        Ok(m) => m,
+                        Err(e) => e,
+                    };
+                    d.master.clear();
+                    d.confirm.clear();
+                    d.old.clear();
+                    d.new.clear();
+                }
+            }
+        }
+
+        // Host-key confirmation: the SSH task suspends on a oneshot while the
+        // UI thread keeps repainting, so no tokio worker is blocked.
         if let Some(d) = self.host_key_dialog.take() {
             let mut open = true;
             let mut answer: Option<bool> = None;
@@ -1188,7 +1983,12 @@ impl eframe::App for App {
             }
             match answer {
                 Some(a) => {
-                    let _ = d.reply.send(a);
+                    // The tab may have been closed or redialled while the
+                    // modal was open: never apply an answer to a stale task.
+                    let live = self.tabs.iter().any(|t| {
+                        t.id == d.tab && t.session.as_ref().is_some_and(|s| s.gen == d.gen)
+                    });
+                    let _ = d.reply.send(if live { a } else { false });
                 }
                 None => self.host_key_dialog = Some(d),
             }
@@ -1682,6 +2482,16 @@ mod tests {
             prompt_col: 0,
             prompt_text: String::new(),
             ghost: None,
+            cwd: None,
+            profile: SessionProfile::new("test", "host", "user"),
+            password: None,
+            reconnect: ReconnectPolicy::default(),
+            gen: 1,
+            closing: Arc::new(AtomicBool::new(false)),
+            reconnect_attempts: 0,
+            reconnect_at: None,
+            restore_on_prompt: false,
+            sftp: SftpPanel::default(),
         };
         // X10 fallback (no 1006): "ESC [ M" + byte(32+btn) + col + row
         mouse_report(&sess, 0, (10, 5), false, egui::Modifiers::default());
