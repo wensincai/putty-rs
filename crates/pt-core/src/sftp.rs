@@ -124,6 +124,11 @@ impl SftpClient {
             .unwrap_or(false)
     }
 
+    /// True when the path exists (file or directory). One round trip.
+    pub async fn exists(&self, path: &str) -> bool {
+        self.s.metadata(path).await.is_ok()
+    }
+
     pub async fn size(&self, path: &str) -> Result<u64> {
         let m = self
             .s

@@ -22,6 +22,7 @@
 | 端口转发 `-R` | ⚠️ 见「已知差异」 | `ssh/portfwd.c` |
 | 代理（HTTP CONNECT / SOCKS5） | ✅ | `proxy/` |
 | GUI（egui）：终端渲染、会话管理、主题、多标签 | ✅ | `unix/window.c` `windows/window.c` |
+| GUI 内置 SFTP 浏览器：拖入上传（多文件/目录、递归、队列进度、整批取消）、拖出下载、冲突策略（替换/跳过）、失败项重试 | ✅ 自研 `pt-gui/sftp_ui.rs` + `pt-dragout`（CF_HDROP） | 原版无对应能力（PuTTY 用 pscp） |
 | 内置 192 套 Xresources 配色（MIT），GUI 顶栏切换 | ✅ `assets/schemes/` | 原版无对应能力 |
 | 可配保活 `ServerAliveInterval`/`ServerAliveCountMax`（全局 + 按主机覆盖） | ✅ `-o`/`--keepalive-*`、会话表单 | `ssh/…` keepalive |
 | 鼠标：选择复制（松开即复制）、右键粘贴、双击选词、三击选行、Shift/中键扩展、Alt 拖拽列选、Ctrl+C 语义 | ✅ | `windows/window.c` |
@@ -49,7 +50,8 @@ crates/
     cell.rs       单元格与 SGR 属性
     shell_integration.rs  OSC 133 / OSC 7 / OSC 9;9 事件
   pt-cli/    `pt`：plink 风格命令行 + `pt sftp` 子命令
-  pt-gui/    `pt-gui`：egui 前端（会话列表、终端网格、选择复制、配色、主机密钥确认）
+  pt-gui/    `pt-gui`：egui 前端（会话列表、终端网格、选择复制、配色、主机密钥确认、SFTP 面板）
+  pt-dragout/ 原生拖出（`DoDragDrop` + `CF_HDROP`），唯一的 FFI crate；其余 crate 保持 `#![forbid(unsafe_code)]`
 assets/schemes/  192 套 MIT Xresources 配色 + LICENSE
 ```
 
@@ -127,12 +129,13 @@ pt-gui
 
 ## 验证
 
-- `cargo test --workspace`：**62 项全绿**（known_hosts 匹配矩阵与通配符/否定、指纹向量、端口转发解析、终端网格/SGR/备用屏/宽字符/滚动区、Shell 集成 OSC 序列与 token 隔离、命令历史脱敏与建议、SFTP 原子路径与续传前缀、鼠标模式跟踪/词边界、GUI 键位映射、配色解析、凭据存取往返）
+- `cargo test --workspace`：**142 项全绿**（known_hosts 匹配矩阵与通配符/否定、指纹向量、端口转发解析、终端网格/SGR/备用屏/宽字符/滚动区、Shell 集成 OSC 序列与 token 隔离、命令历史脱敏与建议、SFTP 原子路径与续传前缀、保险库加密与字段 AAD、TOTP 向量与 otpauth 解析、重连退避决策、脱敏规则、SFTP 批量规划/冲突策略/重试集、拖出 `DROPFILES` 字节布局、鼠标模式跟踪/词边界、GUI 键位映射、配色解析、凭据存取往返）
 - `cargo clippy --workspace --all-targets`：**0 警告**
 - 真实环境端到端：
   - GitHub（`git@github.com`）：公钥认证成功，`--host-key-policy strict` 正确拒绝未知主机，篡改 known_hosts 后报 `HOST KEY CHANGED` 并给出新旧指纹
   - 本机 MSYS2 sshd：`exec` 返回远端退出码；PTY 会话申请成功（`SSH_TTY=/dev/pty0`），`stty size` 与服务端窗口尺寸一致，`window-change` 生效
   - SFTP：2 MB 文件 `put` → `get` 往返 MD5 一致；`ls/mkdir/rm` 可用
+  - 拖出：`DROPFILES` 数据对象经单元测试按字节回读校验（路径含空格、多文件）；`DoDragDrop` 需真实鼠标手势，未做自动化端到端
   - 转发：`-L 18080→http:8099` 与 `-D`（SOCKS5，IP 与域名两种）均返回 HTTP 200
   - GUI：启动正常，窗口标题/会话列表/终端网格渲染
 

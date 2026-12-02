@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 pt-core = { path = "../pt-core" }
 pt-term = { path = "../pt-term" }
+pt-dragout = { path = "../pt-dragout" }
 arboard = "3"
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 tokio = { workspace = true }

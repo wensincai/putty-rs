@@ -16,7 +16,7 @@ use eframe::egui;
 use pt_core::session::ClientHandler;
 use pt_core::sftp::{Entry, SftpClient};
 use russh::client::Handle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -89,6 +89,167 @@ impl CancelFlag {
 }
 
 // ---------------------------------------------------------------------------
+// Batch upload planning
+// ---------------------------------------------------------------------------
+
+/// One local file and the POSIX path it will occupy below the drop directory.
+#[derive(Clone, Debug)]
+pub struct UploadFile {
+    pub local: PathBuf,
+    pub relative: String,
+}
+
+/// What an upload does when the remote target already exists.
+///
+/// `Overwrite` is the default because it matches `scp`/`rsync` and the atomic
+/// writer never damages the old file: bytes land in a sibling partial and only
+/// a fully synced partial is renamed over the target. `Skip` costs one `stat`
+/// per file and leaves existing files untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConflictPolicy {
+    #[default]
+    Overwrite,
+    Skip,
+}
+
+impl ConflictPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            ConflictPolicy::Overwrite => "replace",
+            ConflictPolicy::Skip => "skip",
+        }
+    }
+}
+
+/// Everything needed to re-run a failed transfer without the original drop.
+#[derive(Clone, Debug)]
+pub enum RetryJob {
+    Upload {
+        remote_dir: String,
+        dirs: Vec<String>,
+        files: Vec<UploadFile>,
+    },
+    Download {
+        remote: String,
+        local: PathBuf,
+    },
+}
+
+impl RetryJob {
+    /// Wording for the transfer row so a retry is distinguishable from the
+    /// first attempt.
+    pub fn label(&self) -> String {
+        match self {
+            RetryJob::Upload { files, .. } => {
+                format!("retry {} file(s)", files.len().max(1))
+            }
+            RetryJob::Download { remote, .. } => format!("retry get {remote}"),
+        }
+    }
+}
+
+/// The result of walking the dropped roots before any network work starts.
+/// Directories are stored in pre-order so `mkdir_all` can create parents
+/// before children; files are uploaded afterwards.
+#[derive(Default)]
+struct UploadPlan {
+    dirs: Vec<String>,
+    files: Vec<UploadFile>,
+    bytes: u64,
+    skipped: Vec<String>,
+}
+
+/// Walk dropped paths without following symlinks. A directory is represented
+/// by its relative path (never an absolute local path), so the remote tree
+/// preserves the dropped folder structure.
+fn plan_uploads(roots: &[PathBuf]) -> UploadPlan {
+    let mut plan = UploadPlan::default();
+    for root in roots {
+        let Some(name) = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(safe_name)
+        else {
+            plan.skipped
+                .push(format!("{}: invalid name", root.display()));
+            continue;
+        };
+        let meta = match std::fs::symlink_metadata(root) {
+            Ok(m) => m,
+            Err(e) => {
+                plan.skipped.push(format!("{}: {e}", root.display()));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            plan.skipped.push(format!("{}: symlink", root.display()));
+        } else if meta.is_dir() {
+            plan.dirs.push(name.to_string());
+            walk_local_dir(root, name, &mut plan);
+        } else if meta.is_file() {
+            plan.files.push(UploadFile {
+                local: root.clone(),
+                relative: name.to_string(),
+            });
+            plan.bytes += meta.len();
+        } else {
+            plan.skipped
+                .push(format!("{}: not a regular file", root.display()));
+        }
+    }
+    plan
+}
+
+fn walk_local_dir(dir: &Path, prefix: &str, plan: &mut UploadPlan) {
+    let mut entries: Vec<_> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(Result::ok).collect(),
+        Err(e) => {
+            plan.skipped.push(format!("{}: {e}", dir.display()));
+            return;
+        }
+    };
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let Some(name) = entry
+            .file_name()
+            .to_str()
+            .and_then(safe_name)
+            .map(str::to_owned)
+        else {
+            plan.skipped
+                .push(format!("{}: invalid name", path.display()));
+            continue;
+        };
+        let relative = format!("{prefix}/{name}");
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                plan.skipped.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            // Following directory symlinks can loop forever; upload a link as
+            // a file is not meaningful either, so report it and move on.
+            plan.skipped.push(format!("{}: symlink", path.display()));
+        } else if meta.is_dir() {
+            plan.dirs.push(relative.clone());
+            walk_local_dir(&path, &relative, plan);
+        } else if meta.is_file() {
+            plan.files.push(UploadFile {
+                local: path,
+                relative,
+            });
+            plan.bytes += meta.len();
+        } else {
+            plan.skipped
+                .push(format!("{}: not a regular file", path.display()));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Commands (GUI -> actor) and events (actor -> GUI)
 // ---------------------------------------------------------------------------
 
@@ -110,6 +271,23 @@ pub enum SftpCmd {
         local: PathBuf,
         remote: String,
         atomic: bool,
+        conflict: ConflictPolicy,
+    },
+    /// Upload several dropped files and folders below `remote_dir`.
+    UploadBatch {
+        op: u64,
+        roots: Vec<PathBuf>,
+        remote_dir: String,
+        conflict: ConflictPolicy,
+    },
+    /// Upload an explicit plan: used to retry only the items that failed, so
+    /// a retry never re-sends files that already made it across.
+    UploadItems {
+        op: u64,
+        remote_dir: String,
+        dirs: Vec<String>,
+        files: Vec<UploadFile>,
+        conflict: ConflictPolicy,
     },
     Mkdir {
         path: String,
@@ -153,6 +331,34 @@ pub enum SftpEvent {
     },
     Cancelled {
         op: u64,
+    },
+    /// The destination already existed and the policy said to leave it alone.
+    Skipped {
+        op: u64,
+    },
+    /// A batch has been walked; totals are known before any upload starts.
+    BatchPlan {
+        op: u64,
+        files: u64,
+        dirs: u64,
+        bytes: u64,
+    },
+    /// The item currently being uploaded, for the queue detail line.
+    BatchItem {
+        op: u64,
+        index: u64,
+        total: u64,
+        label: String,
+    },
+    BatchFinished {
+        op: u64,
+        uploaded: u64,
+        failed: Vec<String>,
+        /// Items that failed, kept so the GUI can offer a retry that re-sends
+        /// only what is missing.
+        failed_files: Vec<UploadFile>,
+        failed_dirs: Vec<String>,
+        skipped: Vec<String>,
     },
     Notice {
         message: String,
@@ -205,6 +411,153 @@ fn transfer_progress(emit: &Emit, op: u64) -> impl FnMut(u64, u64) + '_ {
             send(emit, SftpEvent::Progress { op, done, total });
         }
     }
+}
+
+/// Aggregate progress for a batch: `put_atomic` reports bytes of the current
+/// file, while the queue shows completed bytes across the whole drop.
+fn batch_progress(emit: &Emit, op: u64, base: u64, total: u64) -> impl FnMut(u64, u64) + '_ {
+    let mut last = Instant::now() - PROGRESS_INTERVAL;
+    move |done, _file_total| {
+        if last.elapsed() >= PROGRESS_INTERVAL {
+            last = Instant::now();
+            send(
+                emit,
+                SftpEvent::Progress {
+                    op,
+                    done: base + done,
+                    total,
+                },
+            );
+        }
+    }
+}
+
+/// Result of one batch (or retry) pass. Split so the GUI can rebuild the exact
+/// retry set while the message list stays human readable.
+struct UploadOutcome {
+    uploaded: u64,
+    failed: Vec<String>,
+    failed_files: Vec<UploadFile>,
+    failed_dirs: Vec<String>,
+    skipped: Vec<String>,
+    cancelled: bool,
+}
+
+impl UploadOutcome {
+    fn new(skipped: Vec<String>) -> Self {
+        UploadOutcome {
+            uploaded: 0,
+            failed: Vec::new(),
+            failed_files: Vec::new(),
+            failed_dirs: Vec::new(),
+            skipped,
+            cancelled: false,
+        }
+    }
+}
+
+/// Run one plan: create the directories, then push every file.
+///
+/// A failing item never aborts the rest of the batch, but anything that does
+/// fail is remembered so a retry can target it. Progress is measured in
+/// settled bytes, which includes skipped files, so the bar still reaches 100%.
+#[allow(clippy::too_many_arguments)]
+async fn upload_plan(
+    c: &SftpClient,
+    cancel: &CancelFlag,
+    emit: &Emit,
+    op: u64,
+    remote_dir: &str,
+    dirs: &[String],
+    files: &[UploadFile],
+    total_bytes: u64,
+    conflict: ConflictPolicy,
+    skipped: Vec<String>,
+) -> UploadOutcome {
+    let mut out = UploadOutcome::new(skipped);
+    let mut settled = 0u64;
+    for dir in dirs {
+        if cancel.cancelled(op) {
+            out.cancelled = true;
+            return out;
+        }
+        let remote = join_remote(remote_dir, dir);
+        if let Err(e) = c.mkdir_all(&remote).await {
+            out.failed.push(format!("{dir}: {e}"));
+            out.failed_dirs.push(dir.clone());
+        }
+    }
+    let total_files = files.len() as u64;
+    for (i, file) in files.iter().enumerate() {
+        if cancel.cancelled(op) {
+            out.cancelled = true;
+            return out;
+        }
+        send(
+            emit,
+            SftpEvent::BatchItem {
+                op,
+                index: i as u64 + 1,
+                total: total_files,
+                label: file.relative.clone(),
+            },
+        );
+        let remote = join_remote(remote_dir, &file.relative);
+        if conflict == ConflictPolicy::Skip && c.exists(&remote).await {
+            out.skipped.push(format!("{}: exists", file.relative));
+            settled += std::fs::metadata(&file.local).map(|m| m.len()).unwrap_or(0);
+            send(
+                emit,
+                SftpEvent::Progress {
+                    op,
+                    done: settled,
+                    total: total_bytes,
+                },
+            );
+            continue;
+        }
+        let mut progress = batch_progress(emit, op, settled, total_bytes);
+        let xfer = c.put_atomic(&file.local, &remote, &mut progress);
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.wait_for(op) => Err("cancelled".to_string()),
+            r = xfer => r.map_err(|e| e.to_string()),
+        };
+        match outcome {
+            Ok(bytes) => {
+                out.uploaded += bytes;
+                settled += bytes;
+            }
+            Err(message) => {
+                if cancel.cancelled(op) {
+                    out.cancelled = true;
+                    return out;
+                }
+                out.failed.push(format!("{}: {message}", file.relative));
+                out.failed_files.push(file.clone());
+            }
+        }
+    }
+    out
+}
+
+fn finish_batch(emit: &Emit, cancel: &CancelFlag, op: u64, out: UploadOutcome) {
+    if out.cancelled {
+        send(emit, SftpEvent::Cancelled { op });
+        cancel.clear(op);
+        return;
+    }
+    send(
+        emit,
+        SftpEvent::BatchFinished {
+            op,
+            uploaded: out.uploaded,
+            failed: out.failed,
+            failed_files: out.failed_files,
+            failed_dirs: out.failed_dirs,
+            skipped: out.skipped,
+        },
+    );
 }
 
 /// One command loop per SSH connection. `done` fires when the shell ends, so
@@ -375,6 +728,7 @@ pub async fn run_sftp_actor(
                 local,
                 remote,
                 atomic,
+                conflict,
             } => {
                 if cancel.cancelled(op) {
                     send(&emit, SftpEvent::Cancelled { op });
@@ -391,6 +745,10 @@ pub async fn run_sftp_actor(
                     );
                     continue;
                 };
+                if conflict == ConflictPolicy::Skip && c.exists(&remote).await {
+                    send(&emit, SftpEvent::Skipped { op });
+                    continue;
+                }
                 let mut progress = transfer_progress(&emit, op);
                 let xfer = async {
                     if atomic {
@@ -416,6 +774,117 @@ pub async fn run_sftp_actor(
                         },
                     );
                 }
+            }
+            SftpCmd::UploadBatch {
+                op,
+                roots,
+                remote_dir,
+                conflict,
+            } => {
+                if cancel.cancelled(op) {
+                    send(&emit, SftpEvent::Cancelled { op });
+                    cancel.clear(op);
+                    continue;
+                }
+                let Some(c) = ensure(&mut client, &handle, &emit).await else {
+                    send(
+                        &emit,
+                        SftpEvent::Failed {
+                            op,
+                            message: "SFTP subsystem unavailable".into(),
+                        },
+                    );
+                    continue;
+                };
+                // Walking a large tree must not stall the actor's runtime
+                // thread. Send the roots to a blocking worker and keep the
+                // network client here for the upload phase.
+                let plan = match tokio::task::spawn_blocking(move || plan_uploads(&roots)).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send(
+                            &emit,
+                            SftpEvent::Failed {
+                                op,
+                                message: format!("scan failed: {e}"),
+                            },
+                        );
+                        continue;
+                    }
+                };
+                send(
+                    &emit,
+                    SftpEvent::BatchPlan {
+                        op,
+                        files: plan.files.len() as u64,
+                        dirs: plan.dirs.len() as u64,
+                        bytes: plan.bytes,
+                    },
+                );
+                let out = upload_plan(
+                    c,
+                    &cancel,
+                    &emit,
+                    op,
+                    &remote_dir,
+                    &plan.dirs,
+                    &plan.files,
+                    plan.bytes,
+                    conflict,
+                    plan.skipped,
+                )
+                .await;
+                finish_batch(&emit, &cancel, op, out);
+            }
+            SftpCmd::UploadItems {
+                op,
+                remote_dir,
+                dirs,
+                files,
+                conflict,
+            } => {
+                if cancel.cancelled(op) {
+                    send(&emit, SftpEvent::Cancelled { op });
+                    cancel.clear(op);
+                    continue;
+                }
+                let Some(c) = ensure(&mut client, &handle, &emit).await else {
+                    send(
+                        &emit,
+                        SftpEvent::Failed {
+                            op,
+                            message: "SFTP subsystem unavailable".into(),
+                        },
+                    );
+                    continue;
+                };
+                let bytes = files
+                    .iter()
+                    .map(|f| std::fs::metadata(&f.local).map(|m| m.len()).unwrap_or(0))
+                    .sum();
+                send(
+                    &emit,
+                    SftpEvent::BatchPlan {
+                        op,
+                        files: files.len() as u64,
+                        dirs: dirs.len() as u64,
+                        bytes,
+                    },
+                );
+                let out = upload_plan(
+                    c,
+                    &cancel,
+                    &emit,
+                    op,
+                    &remote_dir,
+                    &dirs,
+                    &files,
+                    bytes,
+                    conflict,
+                    Vec::new(),
+                )
+                .await;
+                finish_batch(&emit, &cancel, op, out);
             }
         }
     }
@@ -469,14 +938,20 @@ pub enum TransferState {
     Done,
     Failed(String),
     Cancelled,
+    /// Destination existed and the conflict policy said to leave it alone.
+    Skipped,
 }
 
 pub struct Transfer {
     pub id: u64,
     pub label: String,
+    /// Current item for a batch upload; empty for single transfers.
+    pub detail: Option<String>,
     pub done: u64,
     pub total: u64,
     pub state: TransferState,
+    /// Set for transfers that can be re-issued after a failure.
+    pub retry: Option<RetryJob>,
 }
 
 /// Everything the SFTP view owns. Stored in `Session`, so a redial can reset
@@ -497,6 +972,14 @@ pub struct SftpPanel {
     pub dialog: Option<SftpDialog>,
     pub dialog_input: String,
     pub transfers: Vec<Transfer>,
+    /// What an upload does when the remote file exists. Kept on the panel so
+    /// the choice survives consecutive drops.
+    pub conflict: ConflictPolicy,
+    /// Transfer id of a drag-out that is still staging the file locally.
+    pub pending_drag: Option<u64>,
+    /// A staged file waiting for the button to still be down so the shell
+    /// drag can start.
+    pub drag_ready: Option<PathBuf>,
     /// Whether the initial `home` request has been issued for this actor.
     /// Keeps plain terminal sessions from opening an unused SFTP channel.
     home_requested: bool,
@@ -522,6 +1005,9 @@ impl Default for SftpPanel {
             dialog: None,
             dialog_input: String::new(),
             transfers: Vec::new(),
+            conflict: ConflictPolicy::default(),
+            pending_drag: None,
+            drag_ready: None,
             home_requested: false,
             req: 0,
             op: 0,
@@ -557,6 +1043,8 @@ impl SftpPanel {
         self.path_edit.clear();
         self.transfers.clear();
         self.dialog = None;
+        self.pending_drag = None;
+        self.drag_ready = None;
         self.home_requested = false;
     }
 
@@ -586,7 +1074,7 @@ impl SftpPanel {
         self.op
     }
 
-    pub fn add_transfer(&mut self, id: u64, label: String) {
+    pub fn add_transfer(&mut self, id: u64, label: String) -> &mut Transfer {
         // Keep the panel small: drop finished entries beyond the last 12.
         if self.transfers.len() >= 16 {
             self.transfers
@@ -596,10 +1084,20 @@ impl SftpPanel {
         self.transfers.push(Transfer {
             id,
             label,
+            detail: None,
             done: 0,
             total: 0,
             state: TransferState::Running,
+            retry: None,
         });
+        self.transfers.last_mut().expect("just pushed")
+    }
+
+    /// Remember how to re-issue a transfer, so a failure shows Retry.
+    pub fn set_retry(&mut self, id: u64, job: RetryJob) {
+        if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+            t.retry = Some(job);
+        }
     }
 
     pub fn selected_entry(&self) -> Option<&Entry> {
@@ -657,16 +1155,120 @@ impl SftpPanel {
                     t.total = t.total.max(bytes);
                     t.state = TransferState::Done;
                 }
+                if self.pending_drag == Some(op) {
+                    self.pending_drag = None;
+                    if let Some(RetryJob::Download { local, .. }) = self
+                        .transfers
+                        .iter()
+                        .find(|t| t.id == op)
+                        .and_then(|t| t.retry.clone())
+                    {
+                        self.drag_ready = Some(local);
+                    }
+                }
             }
             SftpEvent::Failed { op, message } => {
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.id == op) {
                     t.state = TransferState::Failed(message);
+                }
+                if self.pending_drag == Some(op) {
+                    self.pending_drag = None;
                 }
             }
             SftpEvent::Cancelled { op } => {
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.id == op) {
                     t.state = TransferState::Cancelled;
                 }
+                if self.pending_drag == Some(op) {
+                    self.pending_drag = None;
+                }
+            }
+            SftpEvent::Skipped { op } => {
+                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == op) {
+                    t.state = TransferState::Skipped;
+                }
+            }
+            SftpEvent::BatchPlan {
+                op,
+                files,
+                dirs,
+                bytes,
+            } => {
+                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == op) {
+                    t.total = bytes;
+                    t.label = format!("upload {files} file(s), {dirs} folder(s)");
+                    t.detail = Some("scanning complete".into());
+                }
+            }
+            SftpEvent::BatchItem {
+                op,
+                index,
+                total,
+                label,
+            } => {
+                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == op) {
+                    t.detail = Some(format!("{index}/{total}  {label}"));
+                }
+            }
+            SftpEvent::BatchFinished {
+                op,
+                uploaded,
+                failed,
+                failed_files,
+                failed_dirs,
+                skipped,
+            } => {
+                // The drop directory is remembered when the batch starts, so
+                // navigating away during the upload cannot misdirect a retry.
+                let remote_dir = self
+                    .transfers
+                    .iter()
+                    .find(|t| t.id == op)
+                    .and_then(|t| match &t.retry {
+                        Some(RetryJob::Upload { remote_dir, .. }) => Some(remote_dir.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| self.cwd.clone());
+                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == op) {
+                    t.done = uploaded;
+                    t.detail = None;
+                    if failed.is_empty() {
+                        t.state = TransferState::Done;
+                    } else {
+                        t.state = TransferState::Failed(format!("{} item(s) failed", failed.len()));
+                        // Only the missing items are kept: a retry must not
+                        // re-send what already landed.
+                        t.retry = Some(RetryJob::Upload {
+                            remote_dir: remote_dir.clone(),
+                            dirs: failed_dirs,
+                            files: failed_files,
+                        });
+                    }
+                }
+                let mut note = if failed.is_empty() {
+                    "upload finished".to_string()
+                } else {
+                    format!(
+                        "upload finished with {} failure(s): {}",
+                        failed.len(),
+                        failed
+                            .iter()
+                            .take(2)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )
+                };
+                if !skipped.is_empty() {
+                    note.push_str(&format!("; {} skipped", skipped.len()));
+                    if let Some(first) = skipped.first() {
+                        note.push_str(&format!(" ({first})"));
+                    }
+                }
+                self.message = Some(note);
+                self.error = None;
+                let path = self.cwd.clone();
+                self.request_list(path);
             }
             SftpEvent::Notice { message, refresh } => {
                 self.message = Some(message);
@@ -695,11 +1297,38 @@ pub enum SftpAction {
     Home,
     Up,
     Refresh,
-    Download { remote: String, local: PathBuf },
-    Upload { local: PathBuf, remote: String },
+    Download {
+        remote: String,
+        local: PathBuf,
+    },
+    Upload {
+        local: PathBuf,
+        remote: String,
+    },
+    UploadBatch {
+        roots: Vec<PathBuf>,
+        remote_dir: String,
+    },
+    /// The user started dragging a remote file out of the window.
+    DragOut {
+        remote: String,
+        name: String,
+        size: u64,
+        mtime: Option<u32>,
+    },
+    /// The file is staged locally and the shell drag may take over.
+    StartDrag(PathBuf),
+    /// Re-issue a failed transfer with only the items that did not arrive.
+    Retry(u64),
     Mkdir(String),
-    Rename { from: String, to: String },
-    Remove { path: String, recursive: bool },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Remove {
+        path: String,
+        recursive: bool,
+    },
     Cancel(u64),
     Pick(PickKind),
 }
@@ -714,6 +1343,53 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
         panel.home_requested = true;
         panel.loading = true;
         actions.push(SftpAction::Home);
+    }
+
+    // Drag-and-drop is accepted only while the pointer is over the SFTP
+    // panel, so dragging a file onto the terminal never starts an upload by
+    // accident. `dropped_files` carries native paths on Windows/macOS/Linux.
+    let drop_area = ui.max_rect();
+    let accepting_drop = ready && panel.dialog.is_none();
+    let pointer_over = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|p| drop_area.contains(p));
+    let hovering =
+        accepting_drop && pointer_over && ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    let dropped: Vec<PathBuf> = if accepting_drop && pointer_over && !panel.cwd.is_empty() {
+        ui.ctx().input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        })
+    } else {
+        Vec::new()
+    };
+    if !dropped.is_empty() {
+        actions.push(SftpAction::UploadBatch {
+            roots: dropped,
+            remote_dir: panel.cwd.clone(),
+        });
+    }
+    if hovering {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+    }
+
+    // A drag-out is staged locally first. The shell drag can only start while
+    // the button is still held; if the download outlived the gesture the file
+    // stays cached, so the next drag is instant.
+    if let Some(path) = panel.drag_ready.take() {
+        let still_down = ui.ctx().input(|i| i.pointer.primary_down());
+        if still_down {
+            actions.push(SftpAction::StartDrag(path));
+        } else {
+            panel.message = Some(format!(
+                "staged {} — drag it again to hand it to Explorer",
+                path.display()
+            ));
+        }
     }
 
     ui.horizontal(|ui| {
@@ -744,6 +1420,30 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
             ui.label("loading…");
         }
     });
+    if hovering {
+        ui.label(
+            egui::RichText::new("Release to upload the dropped files and folders here")
+                .strong()
+                .color(ui.visuals().selection.bg_fill),
+        );
+    } else {
+        ui.label(
+            egui::RichText::new(
+                "Tip: drag files or folders from Explorer into this panel to upload; drag a file name out to copy it to Explorer.",
+            )
+            .weak(),
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.label("If the remote file exists:");
+        egui::ComboBox::from_id_salt("sftp-conflict")
+            .selected_text(panel.conflict.label())
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut panel.conflict, ConflictPolicy::Overwrite, "replace");
+                ui.selectable_value(&mut panel.conflict, ConflictPolicy::Skip, "skip");
+            });
+    });
 
     if let Some(e) = &panel.error {
         ui.label(egui::RichText::new(e).color(egui::Color32::from_rgb(235, 130, 120)));
@@ -758,6 +1458,12 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
     egui::ScrollArea::vertical()
         .max_height(260.0)
         .auto_shrink([false, false])
+        // Drag-to-scroll would swallow the press-and-move that starts a
+        // drag-out from a file row.
+        .scroll_source(egui::scroll_area::ScrollSource {
+            drag: false,
+            ..Default::default()
+        })
         .show(ui, |ui| {
             egui::Grid::new("sftp-entries")
                 .num_columns(4)
@@ -777,15 +1483,30 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
                         } else {
                             "[file]"
                         };
-                        let r = ui.selectable_label(
-                            panel.selected == Some(i),
-                            format!("{icon} {}", e.name),
+                        // Drag sense on the name cell: a press-and-move on a
+                        // file stages it locally and hands it to the shell.
+                        let r = ui.add(
+                            egui::Button::selectable(
+                                panel.selected == Some(i),
+                                format!("{icon} {}", e.name),
+                            )
+                            .sense(egui::Sense::click_and_drag()),
                         );
                         if r.clicked() {
                             panel.selected = Some(i);
                         }
                         if r.double_clicked() && e.is_dir {
                             actions.push(SftpAction::List(join_remote(&panel.cwd, &e.name)));
+                        }
+                        if r.drag_started() && !e.is_dir {
+                            if let Some(name) = safe_name(&e.name) {
+                                actions.push(SftpAction::DragOut {
+                                    remote: join_remote(&panel.cwd, &e.name),
+                                    name: name.to_string(),
+                                    size: e.size,
+                                    mtime: e.mtime,
+                                });
+                            }
                         }
                         ui.label(if e.is_dir {
                             String::new()
@@ -945,7 +1666,9 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
             .show(ui, |ui| {
                 for t in &panel.transfers {
                     ui.horizontal(|ui| {
-                        let frac = if t.total > 0 {
+                        let frac = if matches!(t.state, TransferState::Done) {
+                            1.0
+                        } else if t.total > 0 {
                             (t.done as f32 / t.total as f32).min(1.0)
                         } else {
                             0.0
@@ -956,6 +1679,9 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
                                 .show_percentage(),
                         );
                         ui.label(&t.label);
+                        if let Some(d) = &t.detail {
+                            ui.label(egui::RichText::new(d).weak());
+                        }
                         match &t.state {
                             TransferState::Running => {
                                 if ui.button("Cancel").clicked() {
@@ -968,11 +1694,17 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
                             TransferState::Cancelled => {
                                 ui.label(egui::RichText::new("cancelled").weak());
                             }
+                            TransferState::Skipped => {
+                                ui.label(egui::RichText::new("skipped (exists)").weak());
+                            }
                             TransferState::Failed(m) => {
                                 ui.label(
                                     egui::RichText::new(m)
                                         .color(egui::Color32::from_rgb(235, 130, 120)),
                                 );
+                                if t.retry.is_some() && ui.button("Retry").clicked() {
+                                    actions.push(SftpAction::Retry(t.id));
+                                }
                             }
                         }
                     });
@@ -1166,5 +1898,173 @@ mod tests {
             SftpCmd::List { .. } => {}
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn plans_nested_upload_tree() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("pt-sftp-plan-{}-{stamp}", std::process::id()));
+        let docs = base.join("docs");
+        std::fs::create_dir_all(docs.join("sub")).unwrap();
+        std::fs::write(docs.join("a.txt"), b"12345").unwrap();
+        std::fs::write(docs.join("sub").join("b.txt"), b"67").unwrap();
+
+        let plan = plan_uploads(std::slice::from_ref(&docs));
+        assert_eq!(plan.dirs, vec!["docs", "docs/sub"]);
+        assert_eq!(plan.files.len(), 2);
+        assert_eq!(plan.bytes, 7);
+        assert!(plan.skipped.is_empty());
+        let names: Vec<_> = plan.files.iter().map(|f| f.relative.as_str()).collect();
+        assert_eq!(names, vec!["docs/a.txt", "docs/sub/b.txt"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_events_update_one_transfer() {
+        let mut p = SftpPanel::default();
+        p.add_transfer(9, "upload 2 item(s)".into());
+        p.apply(SftpEvent::BatchPlan {
+            op: 9,
+            files: 2,
+            dirs: 1,
+            bytes: 100,
+        });
+        assert_eq!(p.transfers[0].total, 100);
+        p.apply(SftpEvent::BatchItem {
+            op: 9,
+            index: 2,
+            total: 2,
+            label: "docs/b.txt".into(),
+        });
+        assert_eq!(p.transfers[0].detail.as_deref(), Some("2/2  docs/b.txt"));
+        p.apply(SftpEvent::BatchFinished {
+            op: 9,
+            uploaded: 90,
+            failed: Vec::new(),
+            failed_files: Vec::new(),
+            failed_dirs: Vec::new(),
+            skipped: Vec::new(),
+        });
+        assert_eq!(p.transfers[0].done, 90);
+        assert!(matches!(p.transfers[0].state, TransferState::Done));
+        assert!(p.transfers[0].detail.is_none());
+        assert!(p.transfers[0].retry.is_none());
+        assert!(p.message.as_deref().unwrap().contains("upload finished"));
+    }
+
+    #[test]
+    fn batch_failures_are_reported_without_stopping_the_queue() {
+        let mut p = SftpPanel::default();
+        p.add_transfer(10, "upload 2 item(s)".into());
+        p.apply(SftpEvent::BatchFinished {
+            op: 10,
+            uploaded: 50,
+            failed: vec!["b.txt: permission denied".into()],
+            failed_files: vec![UploadFile {
+                local: PathBuf::from("/local/b.txt"),
+                relative: "docs/b.txt".into(),
+            }],
+            failed_dirs: Vec::new(),
+            skipped: vec!["link: symlink".into()],
+        });
+        assert!(matches!(
+            p.transfers[0].state,
+            TransferState::Failed(ref m) if m.contains("1 item")
+        ));
+        let message = p.message.as_deref().unwrap();
+        assert!(message.contains("1 failure"));
+        assert!(message.contains("1 skipped"));
+    }
+
+    #[test]
+    fn failed_batch_keeps_only_the_missing_items_for_retry() {
+        let mut p = SftpPanel::default();
+        p.add_transfer(11, "upload 3 item(s)".into());
+        p.set_retry(
+            11,
+            RetryJob::Upload {
+                remote_dir: "/srv/drop".into(),
+                dirs: Vec::new(),
+                files: Vec::new(),
+            },
+        );
+        p.apply(SftpEvent::BatchFinished {
+            op: 11,
+            uploaded: 10,
+            failed: vec!["b.txt: permission denied".into()],
+            failed_files: vec![UploadFile {
+                local: PathBuf::from("/local/b.txt"),
+                relative: "docs/b.txt".into(),
+            }],
+            failed_dirs: vec!["docs".into()],
+            skipped: Vec::new(),
+        });
+        // Navigation after the fact must not change where a retry lands.
+        p.cwd = "/elsewhere".into();
+        match p.transfers[0].retry.clone().unwrap() {
+            RetryJob::Upload {
+                remote_dir,
+                dirs,
+                files,
+            } => {
+                assert_eq!(remote_dir, "/srv/drop");
+                assert_eq!(dirs, vec!["docs".to_string()]);
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].relative, "docs/b.txt");
+                assert_eq!(files[0].local, PathBuf::from("/local/b.txt"));
+            }
+            other => panic!("unexpected retry job: {other:?}"),
+        }
+        assert!(p.transfers[0]
+            .retry
+            .as_ref()
+            .unwrap()
+            .label()
+            .contains("retry"));
+    }
+
+    #[test]
+    fn skip_policy_marks_the_transfer_skipped() {
+        let mut p = SftpPanel::default();
+        p.add_transfer(12, "put /srv/a.txt".into());
+        p.apply(SftpEvent::Skipped { op: 12 });
+        assert!(matches!(p.transfers[0].state, TransferState::Skipped));
+    }
+
+    #[test]
+    fn conflict_policy_defaults_to_replace() {
+        assert_eq!(ConflictPolicy::default(), ConflictPolicy::Overwrite);
+        assert_eq!(ConflictPolicy::default().label(), "replace");
+        assert_eq!(ConflictPolicy::Skip.label(), "skip");
+    }
+
+    #[test]
+    fn staged_drag_becomes_ready_only_for_its_own_transfer() {
+        let mut p = SftpPanel::default();
+        p.add_transfer(20, "stage a.bin for drag".into());
+        p.set_retry(
+            20,
+            RetryJob::Download {
+                remote: "/srv/a.bin".into(),
+                local: PathBuf::from("/tmp/pt-gui-drag/x-a.bin"),
+            },
+        );
+        p.pending_drag = Some(20);
+        // A done event for another op must not arm the drag.
+        p.add_transfer(21, "get other".into());
+        p.apply(SftpEvent::Done { op: 21, bytes: 1 });
+        assert!(p.drag_ready.is_none());
+        assert_eq!(p.pending_drag, Some(20));
+        p.apply(SftpEvent::Done { op: 20, bytes: 9 });
+        assert_eq!(
+            p.drag_ready.as_deref(),
+            Some(std::path::Path::new("/tmp/pt-gui-drag/x-a.bin"))
+        );
+        assert!(p.pending_drag.is_none());
     }
 }

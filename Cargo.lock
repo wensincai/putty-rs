@@ -3696,6 +3696,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pt-dragout"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "pt-gui"
 version = "0.1.0"
 dependencies = [
@@ -3705,6 +3714,7 @@ dependencies = [
  "egui",
  "keyring",
  "pt-core",
+ "pt-dragout",
  "pt-term",
  "rfd",
  "russh",

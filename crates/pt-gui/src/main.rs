@@ -23,9 +23,12 @@ use pt_core::shell::{run_shell, InputMsg, ShellChunk, ShellOptions};
 use pt_core::totp::{parse_secret, TotpAutofill};
 use pt_core::vault::{self, Field};
 use pt_core::{ConnectOptions, HostKeyPrompt, KeepaliveConfig, PtError};
+use pt_dragout as drag_out;
 use pt_term::{Cell, Color, Screen, ShellEvent};
 use scheme::Scheme;
-use sftp_ui::{PickKind, SftpAction, SftpCmd, SftpEvent, SftpPanel, ViewMode};
+use sftp_ui::{
+    PickKind, RetryJob, SftpAction, SftpCmd, SftpEvent, SftpPanel, UploadFile, ViewMode,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -876,6 +879,7 @@ impl App {
     /// after the tab borrow is released.
     fn handle_sftp_actions(&mut self, tab: u64, actions: Vec<SftpAction>, ctx: &egui::Context) {
         let mut picks = Vec::new();
+        let mut drags: Vec<PathBuf> = Vec::new();
         let gen = {
             let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else { return };
             let Some(s) = t.session.as_mut() else { return };
@@ -896,13 +900,133 @@ impl App {
                     SftpAction::Download { remote, local } => {
                         let op = p.next_op();
                         p.add_transfer(op, format!("get {remote}"));
+                        p.set_retry(
+                            op,
+                            RetryJob::Download {
+                                remote: remote.clone(),
+                                local: local.clone(),
+                            },
+                        );
                         p.send(SftpCmd::Download { op, remote, local, atomic: true });
                     }
                     SftpAction::Upload { local, remote } => {
                         let op = p.next_op();
                         p.add_transfer(op, format!("put {remote}"));
-                        p.send(SftpCmd::Upload { op, local, remote, atomic: true });
+                        // Remember where a retry would have to write.
+                        p.set_retry(
+                            op,
+                            RetryJob::Upload {
+                                remote_dir: sftp_ui::parent_remote(&remote),
+                                dirs: Vec::new(),
+                                files: vec![UploadFile {
+                                    local: local.clone(),
+                                    relative: remote
+                                        .rsplit('/')
+                                        .next()
+                                        .unwrap_or(&remote)
+                                        .to_string(),
+                                }],
+                            },
+                        );
+                        let conflict = p.conflict;
+                        p.send(SftpCmd::Upload { op, local, remote, atomic: true, conflict });
                     }
+                    SftpAction::UploadBatch { roots, remote_dir } => {
+                        if !roots.is_empty() {
+                            let op = p.next_op();
+                            let n = roots.len();
+                            p.add_transfer(op, format!("upload {n} item(s)"));
+                            // The drop directory is pinned to the transfer so
+                            // a retry after navigating away still lands in the
+                            // folder the user dropped on.
+                            p.set_retry(
+                                op,
+                                RetryJob::Upload {
+                                    remote_dir: remote_dir.clone(),
+                                    dirs: Vec::new(),
+                                    files: Vec::new(),
+                                },
+                            );
+                            let conflict = p.conflict;
+                            p.send(SftpCmd::UploadBatch { op, roots, remote_dir, conflict });
+                        }
+                    }
+                    SftpAction::Retry(id) => {
+                        let job = p
+                            .transfers
+                            .iter()
+                            .find(|t| t.id == id)
+                            .and_then(|t| t.retry.clone());
+                        if let Some(job) = job {
+                            let op = p.next_op();
+                            let label = job.label();
+                            match job.clone() {
+                                RetryJob::Upload {
+                                    remote_dir,
+                                    dirs,
+                                    files,
+                                } => {
+                                    if files.is_empty() && dirs.is_empty() {
+                                        p.message = Some("nothing to retry".into());
+                                    } else {
+                                        p.add_transfer(op, label);
+                                        p.set_retry(op, job);
+                                        let conflict = p.conflict;
+                                        p.send(SftpCmd::UploadItems {
+                                            op,
+                                            remote_dir,
+                                            dirs,
+                                            files,
+                                            conflict,
+                                        });
+                                    }
+                                }
+                                RetryJob::Download { remote, local } => {
+                                    p.add_transfer(op, label);
+                                    p.set_retry(op, job);
+                                    p.send(SftpCmd::Download {
+                                        op,
+                                        remote,
+                                        local,
+                                        atomic: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    SftpAction::DragOut {
+                        remote,
+                        name,
+                        size,
+                        mtime,
+                    } => {
+                        let staged =
+                            drag_out::cache_path(&remote, &name, (size, mtime.unwrap_or(0)));
+                        if drag_out::cached(&staged, size) {
+                            // Already staged at the right size: start the
+                            // shell drag straight away.
+                            drags.push(staged);
+                        } else {
+                            let op = p.next_op();
+                            p.add_transfer(op, format!("stage {name} for drag"));
+                            p.set_retry(
+                                op,
+                                RetryJob::Download {
+                                    remote: remote.clone(),
+                                    local: staged.clone(),
+                                },
+                            );
+                            p.pending_drag = Some(op);
+                            p.message = Some(format!("staging {name} to drag out…"));
+                            p.send(SftpCmd::Download {
+                                op,
+                                remote,
+                                local: staged,
+                                atomic: true,
+                            });
+                        }
+                    }
+                    SftpAction::StartDrag(path) => drags.push(path),
                     SftpAction::Mkdir(name) => {
                         if let Some(n) = sftp_ui::safe_name(&name) {
                             let path = sftp_ui::join_remote(&p.cwd, n);
@@ -943,6 +1067,15 @@ impl App {
             }
             gen
         };
+        for path in drags {
+            if let Err(e) = drag_out::start(std::slice::from_ref(&path)) {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    if let Some(s) = t.session.as_mut() {
+                        s.sftp.message = Some(format!("drag out: {e}"));
+                    }
+                }
+            }
+        }
         for kind in picks {
             self.pick_path(tab, gen, kind, ctx);
         }
