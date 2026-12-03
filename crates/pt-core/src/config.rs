@@ -430,7 +430,8 @@ impl Default for Config {
 }
 
 impl Config {
-    /// `~/.pt-rs/sessions.json`, or `%APPDATA%\pt-rs\sessions.json` on Windows.
+    /// Platform config dir: `%APPDATA%\pt-rs\` (Windows),
+    /// `~/Library/Application Support/pt-rs/` (macOS), `~/.config/pt-rs/` (Linux).
     pub fn path() -> crate::Result<PathBuf> {
         let dir = dirs::config_dir()
             .or_else(dirs::home_dir)

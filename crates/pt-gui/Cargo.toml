@@ -13,7 +13,7 @@ pt-core = { path = "../pt-core" }
 pt-term = { path = "../pt-term" }
 pt-dragout = { path = "../pt-dragout" }
 arboard = "3"
-keyring = { version = "3", default-features = false, features = ["windows-native"] }
+keyring = { version = "3", default-features = false, features = ["windows-native", "apple-native"] }
 tokio = { workspace = true }
 russh = { workspace = true }
 rfd = { workspace = true }

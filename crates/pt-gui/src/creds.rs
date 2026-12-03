@@ -1,9 +1,9 @@
 //! Secret storage with two backends.
 //!
 //! By default secrets live in the OS credential store (Windows Credential
-//! Manager, DPAPI-encrypted per user) instead of `sessions.json`, which is
-//! plaintext. That is convenient but machine-bound: copy the config to
-//! another machine and none of the secrets open.
+//! Manager or macOS Keychain, both per-user) instead of `sessions.json`,
+//! which is plaintext. That is convenient but machine-bound: copy the
+//! config to another machine and none of the secrets open.
 //!
 //! When the master-password vault is enabled, this module switches to the
 //! encrypted file in `pt_core::vault` instead. Enabling migrates every

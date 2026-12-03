@@ -67,12 +67,12 @@ assets/schemes/  192 套 MIT Xresources 配色 + LICENSE
 
 需要 Rust 1.85+。
 
-```powershell
-cargo build --release     # target/release/pt.exe 与 pt-gui.exe
-cargo test                # 62 个单元测试
+```bash
+cargo build --release     # Windows: target/release/pt.exe 与 pt-gui.exe；macOS/Linux: 无 .exe 后缀
+cargo test                # 139 个单元测试
 ```
 
-### Windows 安装包
+### Windows 安装包（NSIS）
 
 仓库内附带 NSIS 3.x 安装包脚本，可生成单文件安装程序：
 
@@ -82,6 +82,19 @@ cargo test                # 62 个单元测试
 ```
 
 安装包已随仓库一并提交，可直接下载 `installer/output/putty-rs-0.1.0-x64-setup.exe` 使用；构建方法、组件说明与卸载行为见 [`installer/README.md`](installer/README.md)。
+
+### macOS 安装包（dmg）
+
+macOS 生成**拖放安装式 dmg**（双击后带背景图与 Applications 快捷方式）。打包需要 `dmgbuild`：
+
+```bash
+python3 -m pip install dmgbuild
+bash installer/macos/package-macos.sh             # 本机架构（arm64 或 x86_64）
+bash installer/macos/package-macos.sh --universal # 同时包含 arm64 + x86_64
+# 产物：installer/output/putty-rs-0.1.0-<arch>.dmg
+```
+
+dmg 内含 `putty-rs.app`（图形界面，拖到 Applications 即安装）、隐藏的 `Extras/`（独立 `pt` 命令行工具与 `安装 CLI.command`）。默认 ad-hoc 签名，可本地运行；对外分发请用 Developer ID 签名并公证，详见 [`installer/README.md`](installer/README.md)。
 
 ## 使用
 
@@ -125,7 +138,7 @@ pt-gui
 
 命令历史需要 shell 发出 OSC 133 提示符标记（iTerm2/bash-preexec 等的标准做法；可用 `ESC ] 133 ; A/B/C/D BEL`）。标记可附带本会话 token（`ESC ] 133 ; B ; motty=<token> BEL`），配置后其它程序的伪造标记会被忽略。GUI 在提示符后显示灰字建议，按 **Right** 或 **End** 接受。密码提示、含凭据的命令、粘贴内容和备用屏输出都不会被记录。
 
-配置与会话保存在 `%APPDATA%\pt-rs\sessions.json`（Windows）或 `~/.config/pt-rs/sessions.json`；命令历史保存在同目录的 `command_history.json`。GUI 顶栏可选择 192 套内置配色（默认 PuTTY 16 色）。GUI 的密码**不写入 sessions.json**（该文件为明文 JSON），而是按需存入 **Windows 凭据管理器**（DPAPI 加密、绑定当前用户）：会话表单里输入密码后 "Save & connect"、或在连接时密码框勾选 "Remember password" 即记忆，之后点 ▶ 直接免密连接；若服务端拒绝已记忆的密码会自动清除并重新询问。删除会话时同步删除其凭据。CLI 的密码仍只在内存/环境变量。
+配置与会话保存在 `%APPDATA%\pt-rs\sessions.json`（Windows）、`~/Library/Application Support/pt-rs/sessions.json`（macOS）或 `~/.config/pt-rs/sessions.json`（Linux）；命令历史保存在同目录的 `command_history.json`。GUI 顶栏可选择 192 套内置配色（默认 PuTTY 16 色）。GUI 的密码**不写入 sessions.json**（该文件为明文 JSON），而是按需存入系统凭据管理器（Windows 凭据管理器 / macOS 钥匙串）：会话表单里输入密码后 "Save & connect"、或在连接时密码框勾选 "Remember password" 即记忆，之后点 ▶ 直接免密连接；若服务端拒绝已记忆的密码会自动清除并重新询问。删除会话时同步删除其凭据。CLI 的密码仍只在内存/环境变量。
 
 ## 验证
 
