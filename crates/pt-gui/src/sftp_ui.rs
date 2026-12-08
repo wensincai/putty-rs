@@ -1475,7 +1475,33 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
                     ui.label(egui::RichText::new("Mode").strong());
                     ui.label(egui::RichText::new("Type").strong());
                     ui.end_row();
+
+                    // Synthetic ".." row. SFTP servers (OpenSSH included) do
+                    // not return "." / ".." entries, but WinSCP/FileZilla and
+                    // every file manager offer one; same action as the Up
+                    // button. Not selectable and not draggable: it is a
+                    // navigation shortcut, not a real remote entry.
+                    if panel.cwd != "/" && !panel.cwd.is_empty() {
+                        let r = ui.add(
+                            egui::Button::selectable(false, "[dir] ..")
+                                .sense(egui::Sense::click()),
+                        );
+                        if r.double_clicked() {
+                            actions.push(SftpAction::Up);
+                        }
+                        ui.label("");
+                        ui.label("");
+                        ui.label("directory");
+                        ui.end_row();
+                    }
+
                     for (i, e) in panel.entries.iter().enumerate() {
+                        // Some non-standard servers do emit dot entries; the
+                        // synthetic row above already covers "..", and a "."
+                        // row would only join to a no-op path.
+                        if e.name == "." || e.name == ".." {
+                            continue;
+                        }
                         let icon = if e.is_dir {
                             "[dir]"
                         } else if e.is_symlink {
