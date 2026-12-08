@@ -11,6 +11,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod creds;
+mod fonts;
 mod scheme;
 mod schemes_data;
 mod sftp_ui;
@@ -253,11 +254,17 @@ struct VaultDialog {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // egui 自带字库不含汉字，未装 fallback 时中文（终端 / SFTP / 界面）
+        // 会全部画成方块。必须在第一帧之前注册。
+        let cjk_font = fonts::install(&cc.egui_ctx);
         let mut style = (*cc.egui_ctx.style()).clone();
         style.visuals = egui::Visuals::dark();
         cc.egui_ctx.set_style(style);
         let cfg = Config::load().unwrap_or_default();
         let mut startup_status = String::new();
+        if cjk_font.is_none() {
+            startup_status = "No CJK font found on this system — Chinese text may show as boxes.".into();
+        }
         match vault::init(creds::vault_dek_load()) {
             Ok(st) if st.enabled && !st.unlocked => {
                 startup_status = "Vault is locked — open Vault to unlock it before connecting.".into();
