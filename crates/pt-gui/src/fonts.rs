@@ -16,11 +16,11 @@ use std::path::PathBuf;
 /// file (ab_glyph supports collections).
 const SYSTEM_FONTS: &[&str] = &[
     // Windows
-    "msyh.ttc",      // Microsoft YaHei (微软雅黑, Win8+)
-    "msyh.ttf",      // Microsoft YaHei (Win7 layout)
-    "simhei.ttf",    // SimHei (黑体)
-    "simsun.ttc",    // SimSun (宋体)
-    "Deng.ttf",      // DengXian (等线)
+    "msyh.ttc",   // Microsoft YaHei (微软雅黑, Win8+)
+    "msyh.ttf",   // Microsoft YaHei (Win7 layout)
+    "simhei.ttf", // SimHei (黑体)
+    "simsun.ttc", // SimSun (宋体)
+    "Deng.ttf",   // DengXian (等线)
     // macOS
     "/System/Library/Fonts/PingFang.ttc",
     "/System/Library/Fonts/Hiragino Sans GB.ttc",

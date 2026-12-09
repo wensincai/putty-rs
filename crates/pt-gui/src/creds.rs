@@ -91,7 +91,9 @@ pub fn migrate_to_vault(targets: &[String]) -> Result<usize, String> {
         ];
         for (field, account) in accounts {
             let Some(e) = entry(&account) else { continue };
-            let Ok(value) = e.get_password() else { continue };
+            let Ok(value) = e.get_password() else {
+                continue;
+            };
             if value.is_empty() {
                 continue;
             }
@@ -123,7 +125,9 @@ pub fn vault_dek_save(dek: [u8; 32]) -> Result<(), String> {
 pub fn vault_dek_load() -> Option<[u8; 32]> {
     let entry = Entry::new(VAULT_SERVICE, VAULT_DEK_ACCOUNT).ok()?;
     let text = entry.get_password().ok()?;
-    let raw = base64::engine::general_purpose::STANDARD.decode(text.trim()).ok()?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .ok()?;
     raw.try_into().ok()
 }
 

@@ -22,6 +22,17 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 const CHUNK: usize = 256 * 1024;
 
+/// One message of a streamed download (`SftpClient::get_stream`).
+///
+/// `Data` chunks are forwarded to an `IStream` reader on the drag thread;
+/// `End` is EOF; `Error` tells the reader why the bytes stopped.
+#[derive(Debug)]
+pub enum StreamMsg {
+    Data(Vec<u8>),
+    End,
+    Error(String),
+}
+
 /// One directory entry, normalised for display.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -195,6 +206,55 @@ impl SftpClient {
             progress(done, total);
         }
         lf.flush().await?;
+        Ok(done)
+    }
+
+    /// Stream `remote` to a channel instead of a local file.
+    ///
+    /// Used by drag-out: the drop target reads an `IStream` on another thread,
+    /// and every chunk read here is handed over as it arrives. The channel is
+    /// bounded, so a slow consumer applies back-pressure to the SFTP read
+    /// instead of buffering the whole file in memory.
+    ///
+    /// Returns the byte count. `cancel` is polled between chunks: the GUI sets
+    /// it when the drag is abandoned or Explorer stops copying.
+    pub async fn get_stream(
+        &self,
+        remote: &str,
+        tx: &tokio::sync::mpsc::Sender<StreamMsg>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<u64> {
+        use std::sync::atomic::Ordering;
+
+        let mut rf = self
+            .s
+            .open(remote)
+            .await
+            .map_err(|e| PtError::Sftp(format!("open remote {remote}: {e}")))?;
+        let mut buf = vec![0u8; CHUNK];
+        let mut done = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx
+                    .send(StreamMsg::Error("cancelled".into()))
+                    .await;
+                return Err(PtError::Sftp("cancelled".into()));
+            }
+            let n = rf
+                .read(&mut buf)
+                .await
+                .map_err(|e| PtError::Sftp(format!("read remote: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            done += n as u64;
+            // `send` also fails when the reader was dropped: treat that as a
+            // cancellation rather than an error the user needs to see.
+            if tx.send(StreamMsg::Data(buf[..n].to_vec())).await.is_err() {
+                return Err(PtError::Sftp("cancelled".into()));
+            }
+        }
+        let _ = tx.send(StreamMsg::End).await;
         Ok(done)
     }
 

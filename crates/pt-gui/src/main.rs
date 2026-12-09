@@ -53,10 +53,29 @@ fn main() -> eframe::Result<()> {
 /// the connection generation. Events from an older attempt are ignored: a
 /// late `Output` or `Closed` must never mutate a freshly redialled tab.
 enum UiEvent {
-    Output { tab: u64, gen: u64, data: Vec<u8> },
-    Connected { tab: u64, gen: u64, fingerprint: String },
-    Closed { tab: u64, gen: u64, status: Option<u32>, reason: CloseReason },
-    Failed { tab: u64, gen: u64, message: String, retryable: bool, auth_failed: bool },
+    Output {
+        tab: u64,
+        gen: u64,
+        data: Vec<u8>,
+    },
+    Connected {
+        tab: u64,
+        gen: u64,
+        fingerprint: String,
+    },
+    Closed {
+        tab: u64,
+        gen: u64,
+        status: Option<u32>,
+        reason: CloseReason,
+    },
+    Failed {
+        tab: u64,
+        gen: u64,
+        message: String,
+        retryable: bool,
+        auth_failed: bool,
+    },
     HostKeyRequest {
         tab: u64,
         gen: u64,
@@ -66,10 +85,19 @@ enum UiEvent {
     /// A result from the SFTP actor. `(tab, gen)` is checked before applying
     /// it, exactly like terminal output, so a redialled tab never receives a
     /// listing from the previous connection.
-    Sftp { tab: u64, gen: u64, ev: SftpEvent },
+    Sftp {
+        tab: u64,
+        gen: u64,
+        ev: SftpEvent,
+    },
     /// Result of a native file/folder picker. The dialog runs in a tokio task
     /// so the UI thread never blocks on the Windows common dialog.
-    SftpPick { tab: u64, gen: u64, kind: PickKind, path: Option<PathBuf> },
+    SftpPick {
+        tab: u64,
+        gen: u64,
+        kind: PickKind,
+        path: Option<PathBuf>,
+    },
 }
 
 /// Pending fingerprint confirmation shown to the user.
@@ -218,6 +246,9 @@ struct App {
     host_key_dialog: Option<HostKeyDialog>,
     vault_dialog: Option<VaultDialog>,
     schemes: Vec<Scheme>,
+    /// Native window handle. OLE drag-out needs capture on a window owned by
+    /// the thread that calls `DoDragDrop`, and that window is this one.
+    hwnd: Option<isize>,
 }
 
 /// Everything one SSH task needs to dial a tab. Grouping these avoids a
@@ -263,11 +294,13 @@ impl App {
         let cfg = Config::load().unwrap_or_default();
         let mut startup_status = String::new();
         if cjk_font.is_none() {
-            startup_status = "No CJK font found on this system — Chinese text may show as boxes.".into();
+            startup_status =
+                "No CJK font found on this system — Chinese text may show as boxes.".into();
         }
         match vault::init(creds::vault_dek_load()) {
             Ok(st) if st.enabled && !st.unlocked => {
-                startup_status = "Vault is locked — open Vault to unlock it before connecting.".into();
+                startup_status =
+                    "Vault is locked — open Vault to unlock it before connecting.".into();
             }
             Err(e) => startup_status = format!("vault: {e}"),
             _ => {}
@@ -283,6 +316,42 @@ impl App {
             .build()
             .expect("tokio runtime");
         let (evt_tx, evt_rx) = channel();
+        let hwnd = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            cc.window_handle().ok().and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            })
+        };
+        // winit's own drop target refuses the whole window and throws the drop
+        // point away, so incoming drags are handled by a target of our own
+        // (installed here, queried from `sftp_ui`).
+        if let Some(hwnd) = hwnd {
+            match drag_out::install_drop_target(hwnd) {
+                Ok(()) => {
+                    let ctx = cc.egui_ctx.clone();
+                    drag_out::set_repaint_hook(move || ctx.request_repaint());
+                }
+                Err(e) => {
+                    if !startup_status.is_empty() {
+                        startup_status.push(' ');
+                    }
+                    startup_status.push_str(&format!("Drop target: {e}"));
+                }
+            }
+        }
+        // Windows refuses to deliver a drag from a normal-integrity Explorer
+        // to an elevated window (UIPI): no drop callback at all, just the
+        // "no entry" cursor. Only the user can fix that, so say it plainly.
+        if drag_out::running_elevated() {
+            if !startup_status.is_empty() {
+                startup_status.push(' ');
+            }
+            startup_status.push_str(
+                "Running as administrator: Windows blocks drops from Explorer — \
+                 start the app from the Start menu instead.",
+            );
+        }
         App {
             cfg,
             tabs: Vec::new(),
@@ -301,6 +370,7 @@ impl App {
             host_key_dialog: None,
             vault_dialog: None,
             schemes,
+            hwnd,
         }
     }
 
@@ -336,7 +406,9 @@ impl App {
         }
         if profile.auth.key_path.is_some() {
             self.connect(profile, None, ctx);
-        } else if let Some(pw) = creds::get(Field::Password, creds::login_account(&profile.target())) {
+        } else if let Some(pw) =
+            creds::get(Field::Password, creds::login_account(&profile.target()))
+        {
             self.connect_stored(profile, pw, ctx);
         } else {
             self.pw_dialog = Some(PwDialog {
@@ -355,7 +427,11 @@ impl App {
         if pw.is_empty() {
             self.start_connect(profile, ctx);
         } else {
-            if let Err(e) = creds::set(Field::Password, creds::login_account(&profile.target()), &pw) {
+            if let Err(e) = creds::set(
+                Field::Password,
+                creds::login_account(&profile.target()),
+                &pw,
+            ) {
                 self.status = format!("cannot remember password: {e}");
             }
             self.connect(profile, Some(pw), ctx);
@@ -421,7 +497,9 @@ impl App {
     /// the vault may have been unlocked since the previous failure, and a
     /// rejected password must not be reused blindly.
     fn start_session(&mut self, id: u64, ctx: egui::Context) {
-        let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
         let Some(s) = t.session.as_mut() else { return };
         s.gen = s.gen.wrapping_add(1);
         s.closing.store(false, Ordering::SeqCst);
@@ -456,7 +534,9 @@ impl App {
     /// Redial a disconnected tab, preserving its screen and scrollback.
     fn reconnect_tab(&mut self, id: u64, ctx: egui::Context) {
         {
-            let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+            let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else {
+                return;
+            };
             let Some(s) = t.session.as_mut() else { return };
             if s.connected {
                 return;
@@ -491,7 +571,15 @@ impl App {
     }
 
     fn spawn_session(&mut self, dial: Dial) {
-        let Dial { tab: id, gen, profile, password, closing, input: irx, ctx } = dial;
+        let Dial {
+            tab: id,
+            gen,
+            profile,
+            password,
+            closing,
+            input: irx,
+            ctx,
+        } = dial;
         let target = profile.target();
         let mut profile = profile;
         // sessions.json is plaintext: refill secrets from the OS store here
@@ -525,8 +613,12 @@ impl App {
         let term = profile.terminal.term.clone();
         let keepalive = KeepaliveConfig {
             enabled: self.cfg.defaults.keepalive,
-            secs: profile.keepalive_secs.unwrap_or(self.cfg.defaults.keepalive_secs),
-            max: profile.keepalive_max.unwrap_or(self.cfg.defaults.keepalive_max),
+            secs: profile
+                .keepalive_secs
+                .unwrap_or(self.cfg.defaults.keepalive_secs),
+            max: profile
+                .keepalive_max
+                .unwrap_or(self.cfg.defaults.keepalive_max),
         };
         self.rt.spawn(async move {
             let mut opts = ConnectOptions::new(profile);
@@ -537,7 +629,12 @@ impl App {
             opts.host_key_prompt = Some(Arc::new(move |req: HostKeyPrompt| {
                 let (tx, rx) = oneshot::channel();
                 if evt_prompt
-                    .send(UiEvent::HostKeyRequest { tab: id, gen, request: req, reply: tx })
+                    .send(UiEvent::HostKeyRequest {
+                        tab: id,
+                        gen,
+                        request: req,
+                        reply: tx,
+                    })
                     .is_err()
                 {
                     return Box::pin(async { false });
@@ -606,7 +703,11 @@ impl App {
                         let bytes = match chunk {
                             ShellChunk::Stdout(d) | ShellChunk::Stderr(d) => d,
                         };
-                        let _ = evt_out.send(UiEvent::Output { tab: id, gen, data: bytes });
+                        let _ = evt_out.send(UiEvent::Output {
+                            tab: id,
+                            gen,
+                            data: bytes,
+                        });
                         ctx_out.request_repaint();
                     })
                     .await;
@@ -628,7 +729,12 @@ impl App {
                     } else {
                         CloseReason::Lost
                     };
-                    let _ = evt.send(UiEvent::Closed { tab: id, gen, status, reason });
+                    let _ = evt.send(UiEvent::Closed {
+                        tab: id,
+                        gen,
+                        status,
+                        reason,
+                    });
                 }
                 Err(e) => {
                     let retryable = retryable_error(&e);
@@ -654,9 +760,11 @@ impl App {
                     // history store after the tab borrow ends.
                     let mut pending: Vec<(String, String, String, bool)> = Vec::new();
                     let mut restored: Option<String> = None;
-                    if let Some(t) = self.tabs.iter_mut().find(|t| {
-                        t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
-                    }) {
+                    if let Some(t) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen))
+                    {
                         if let Some(s) = &mut t.session {
                             s.screen.feed(&data);
                             for r in s.screen.take_responses() {
@@ -684,7 +792,8 @@ impl App {
                                             if let Some(cmd) =
                                                 s.cwd.as_deref().and_then(restore_command)
                                             {
-                                                let _ = s.input.send(InputMsg::Data(cmd.into_bytes()));
+                                                let _ =
+                                                    s.input.send(InputMsg::Data(cmd.into_bytes()));
                                                 restored = s.cwd.clone();
                                             }
                                         }
@@ -692,7 +801,8 @@ impl App {
                                     ShellEvent::CommandStart { owned } => {
                                         if let Some(row) = s.prompt_row.take() {
                                             let line = s.screen.line_text(row);
-                                            let command: String = line.chars().skip(s.prompt_col).collect();
+                                            let command: String =
+                                                line.chars().skip(s.prompt_col).collect();
                                             let command = command.trim().to_string();
                                             if !command.is_empty() {
                                                 pending.push((
@@ -734,10 +844,16 @@ impl App {
                         self.history.record(&command, &ctx);
                     }
                 }
-                UiEvent::Connected { tab, gen, fingerprint } => {
-                    if let Some(t) = self.tabs.iter_mut().find(|t| {
-                        t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
-                    }) {
+                UiEvent::Connected {
+                    tab,
+                    gen,
+                    fingerprint,
+                } => {
+                    if let Some(t) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen))
+                    {
                         t.status = format!("connected ({fingerprint})");
                         if let Some(s) = &mut t.session {
                             s.connected = true;
@@ -749,7 +865,12 @@ impl App {
                         }
                     }
                 }
-                UiEvent::Closed { tab, gen, status, reason } => {
+                UiEvent::Closed {
+                    tab,
+                    gen,
+                    status,
+                    reason,
+                } => {
                     tracing::info!(?status, ?reason, "session closed");
                     let idx = self.tabs.iter().position(|t| {
                         t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
@@ -767,13 +888,16 @@ impl App {
                     // Unexpected loss: keep the tab and its scrollback, and
                     // schedule a retry with exponential backoff.
                     let t = &mut self.tabs[idx];
-                    let Some(s) = t.session.as_mut() else { continue };
+                    let Some(s) = t.session.as_mut() else {
+                        continue;
+                    };
                     s.connected = false;
                     s.error = None;
                     let policy = s.reconnect;
                     let attempts = s.reconnect_attempts;
                     let next = attempts + 1;
-                    let (retry, delay, at) = if policy.should_reconnect(CloseReason::Lost, attempts) {
+                    let (retry, delay, at) = if policy.should_reconnect(CloseReason::Lost, attempts)
+                    {
                         let d = policy.delay(next);
                         (true, d, Some(Instant::now() + d))
                     } else {
@@ -795,12 +919,24 @@ impl App {
                         ctx.request_repaint_after(delay);
                     }
                 }
-                UiEvent::HostKeyRequest { tab, gen, request, reply } => {
-                    if let Some(t) = self.tabs.iter_mut().find(|t| {
-                        t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
-                    }) {
+                UiEvent::HostKeyRequest {
+                    tab,
+                    gen,
+                    request,
+                    reply,
+                } => {
+                    if let Some(t) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen))
+                    {
                         t.status = format!("confirm host key for {}", t.title);
-                        self.host_key_dialog = Some(HostKeyDialog { tab, gen, request, reply });
+                        self.host_key_dialog = Some(HostKeyDialog {
+                            tab,
+                            gen,
+                            request,
+                            reply,
+                        });
                         ctx.request_repaint();
                     } else {
                         // Tab gone or redialled: drop the answer so the SSH
@@ -808,19 +944,31 @@ impl App {
                         drop(reply);
                     }
                 }
-                UiEvent::Failed { tab, gen, message, retryable, auth_failed } => {
+                UiEvent::Failed {
+                    tab,
+                    gen,
+                    message,
+                    retryable,
+                    auth_failed,
+                } => {
                     let idx = self.tabs.iter().position(|t| {
                         t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
                     });
                     let Some(idx) = idx else { continue };
                     let t = &mut self.tabs[idx];
                     let (retry, delay, stale_pw) = {
-                        let Some(s) = t.session.as_mut() else { continue };
+                        let Some(s) = t.session.as_mut() else {
+                            continue;
+                        };
                         s.connected = false;
                         s.error = Some(message.clone());
                         // Only a rejected *password* is stale. A host-key
                         // mismatch or a network drop says nothing about it.
-                        let stale = if auth_failed { s.stored_pw_target.take() } else { None };
+                        let stale = if auth_failed {
+                            s.stored_pw_target.take()
+                        } else {
+                            None
+                        };
                         let policy = s.reconnect;
                         let attempts = s.reconnect_attempts;
                         let next = attempts + 1;
@@ -842,8 +990,14 @@ impl App {
                     } else if retry {
                         format!(
                             "error: {message} — retry {}/{} in {}s",
-                            t.session.as_ref().map(|s| s.reconnect_attempts).unwrap_or(0),
-                            t.session.as_ref().map(|s| s.reconnect.max_attempts).unwrap_or(0),
+                            t.session
+                                .as_ref()
+                                .map(|s| s.reconnect_attempts)
+                                .unwrap_or(0),
+                            t.session
+                                .as_ref()
+                                .map(|s| s.reconnect.max_attempts)
+                                .unwrap_or(0),
                             delay.as_secs()
                         )
                     } else {
@@ -854,19 +1008,28 @@ impl App {
                     }
                 }
                 UiEvent::Sftp { tab, gen, ev } => {
-                    if let Some(t) = self.tabs.iter_mut().find(|t| {
-                        t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
-                    }) {
+                    if let Some(t) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen))
+                    {
                         if let Some(s) = &mut t.session {
                             s.sftp.apply(ev);
                         }
                         ctx.request_repaint();
                     }
                 }
-                UiEvent::SftpPick { tab, gen, kind, path } => {
-                    if let Some(t) = self.tabs.iter_mut().find(|t| {
-                        t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen)
-                    }) {
+                UiEvent::SftpPick {
+                    tab,
+                    gen,
+                    kind,
+                    path,
+                } => {
+                    if let Some(t) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab && t.session.as_ref().is_some_and(|s| s.gen == gen))
+                    {
                         if let (Some(s), Some(p)) = (&mut t.session, path) {
                             let text = p.to_string_lossy().into_owned();
                             match kind {
@@ -886,9 +1049,10 @@ impl App {
     /// after the tab borrow is released.
     fn handle_sftp_actions(&mut self, tab: u64, actions: Vec<SftpAction>, ctx: &egui::Context) {
         let mut picks = Vec::new();
-        let mut drags: Vec<PathBuf> = Vec::new();
         let gen = {
-            let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else { return };
+            let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else {
+                return;
+            };
             let Some(s) = t.session.as_mut() else { return };
             let gen = s.gen;
             let p = &mut s.sftp;
@@ -914,7 +1078,12 @@ impl App {
                                 local: local.clone(),
                             },
                         );
-                        p.send(SftpCmd::Download { op, remote, local, atomic: true });
+                        p.send(SftpCmd::Download {
+                            op,
+                            remote,
+                            local,
+                            atomic: true,
+                        });
                     }
                     SftpAction::Upload { local, remote } => {
                         let op = p.next_op();
@@ -936,7 +1105,13 @@ impl App {
                             },
                         );
                         let conflict = p.conflict;
-                        p.send(SftpCmd::Upload { op, local, remote, atomic: true, conflict });
+                        p.send(SftpCmd::Upload {
+                            op,
+                            local,
+                            remote,
+                            atomic: true,
+                            conflict,
+                        });
                     }
                     SftpAction::UploadBatch { roots, remote_dir } => {
                         if !roots.is_empty() {
@@ -955,7 +1130,12 @@ impl App {
                                 },
                             );
                             let conflict = p.conflict;
-                            p.send(SftpCmd::UploadBatch { op, roots, remote_dir, conflict });
+                            p.send(SftpCmd::UploadBatch {
+                                op,
+                                roots,
+                                remote_dir,
+                                conflict,
+                            });
                         }
                     }
                     SftpAction::Retry(id) => {
@@ -1007,33 +1187,66 @@ impl App {
                         size,
                         mtime,
                     } => {
-                        let staged =
-                            drag_out::cache_path(&remote, &name, (size, mtime.unwrap_or(0)));
-                        if drag_out::cached(&staged, size) {
-                            // Already staged at the right size: start the
-                            // shell drag straight away.
-                            drags.push(staged);
-                        } else {
-                            let op = p.next_op();
-                            p.add_transfer(op, format!("stage {name} for drag"));
-                            p.set_retry(
-                                op,
-                                RetryJob::Download {
-                                    remote: remote.clone(),
-                                    local: staged.clone(),
-                                },
-                            );
-                            p.pending_drag = Some(op);
-                            p.message = Some(format!("staging {name} to drag out…"));
-                            p.send(SftpCmd::Download {
-                                op,
-                                remote,
-                                local: staged,
-                                atomic: true,
+                        // Virtual file: the drag starts now, while the button
+                        // is still held, and Explorer pulls the bytes while it
+                        // copies. No staging download, so the drop target is
+                        // whatever folder the user releases over.
+                        if let Some(cmd_tx) = p.tx.clone() {
+                            drag_out::log(format!("DragOut action for {remote} ({size} bytes)"));
+                            let staged =
+                                drag_out::cache_path(&remote, &name, (size, mtime.unwrap_or(0)));
+                            let cached = drag_out::cached(&staged, size).then_some(staged.clone());
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            let open_remote = remote.clone();
+                            let open_cancel = cancel.clone();
+                            let open: drag_out::OpenFn = Arc::new(move || {
+                                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                                cmd_tx
+                                    .send(SftpCmd::StreamFile {
+                                        remote: open_remote.clone(),
+                                        tx,
+                                        cancel: open_cancel.clone(),
+                                    })
+                                    .map_err(|_| "SFTP channel closed".to_string())?;
+                                let stream = DragStream {
+                                    rx,
+                                    buf: Vec::new(),
+                                    pos: 0,
+                                    done: false,
+                                    cancel: open_cancel.clone(),
+                                };
+                                Ok(Box::new(stream) as Box<dyn std::io::Read + Send>)
                             });
+                            let file = drag_out::VirtualFile {
+                                name: name.clone(),
+                                size: Some(size),
+                                cached,
+                                open,
+                            };
+                            let started = match self.hwnd {
+                                Some(hwnd) => drag_out::start_virtual_in_window(file, hwnd),
+                                None => Err("no window handle for drag-out".to_string()),
+                            };
+                            // `DoDragDrop` runs a nested OLE loop on this very
+                            // thread and swallows the mouse-up that ends the
+                            // gesture. egui never sees the release, so it keeps
+                            // believing the primary button is down: every later
+                            // click is treated as a drag in progress and the
+                            // wheel stays bound to whatever was hovered when the
+                            // drag began (the "focus stuck on the transfers
+                            // box" symptom). Drop the stale button state.
+                            ctx.input_mut(|i| i.pointer = egui::PointerState::default());
+                            ctx.request_repaint();
+                            match started {
+                                Ok(()) => {
+                                    p.message = Some(format!("drag finished — {name}"));
+                                }
+                                Err(e) => p.message = Some(format!("drag out: {e}")),
+                            }
+                        } else {
+                            p.message = Some("SFTP is not ready yet".into());
                         }
                     }
-                    SftpAction::StartDrag(path) => drags.push(path),
                     SftpAction::Mkdir(name) => {
                         if let Some(n) = sftp_ui::safe_name(&name) {
                             let path = sftp_ui::join_remote(&p.cwd, n);
@@ -1059,10 +1272,9 @@ impl App {
                         // The flag is shared with the running transfer: flip
                         // it directly instead of queueing behind a busy actor.
                         // Ignore a stale button press for a finished transfer.
-                        let running = p
-                            .transfers
-                            .iter()
-                            .any(|t| t.id == op && matches!(t.state, sftp_ui::TransferState::Running));
+                        let running = p.transfers.iter().any(|t| {
+                            t.id == op && matches!(t.state, sftp_ui::TransferState::Running)
+                        });
                         if running {
                             if let Some(c) = &p.cancel {
                                 c.cancel(op);
@@ -1074,15 +1286,6 @@ impl App {
             }
             gen
         };
-        for path in drags {
-            if let Err(e) = drag_out::start(std::slice::from_ref(&path)) {
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
-                    if let Some(s) = t.session.as_mut() {
-                        s.sftp.message = Some(format!("drag out: {e}"));
-                    }
-                }
-            }
-        }
         for kind in picks {
             self.pick_path(tab, gen, kind, ctx);
         }
@@ -1104,7 +1307,12 @@ impl App {
                     .await
                     .map(|f| f.path().to_path_buf()),
             };
-            let _ = evt.send(UiEvent::SftpPick { tab, gen, kind, path: picked });
+            let _ = evt.send(UiEvent::SftpPick {
+                tab,
+                gen,
+                kind,
+                path: picked,
+            });
             ctx.request_repaint();
         });
     }
@@ -1140,7 +1348,9 @@ impl App {
             let mut px = pt_core::ProxyConfig::parse(f.proxy.trim()).ok();
             if let Some(proxy) = px.as_mut() {
                 if let Some(pass) = proxy.pass.take() {
-                    if let Err(e) = creds::set(Field::Password, &creds::proxy_account(&target), &pass) {
+                    if let Err(e) =
+                        creds::set(Field::Password, &creds::proxy_account(&target), &pass)
+                    {
                         self.status = format!("cannot remember proxy password: {e}");
                     }
                 }
@@ -1163,12 +1373,17 @@ impl App {
         // Non-empty secret fields mean "remember this". Empty keeps whatever
         // is already in the credential store — never write them to the config.
         if !f.password.is_empty() {
-            if let Err(e) = creds::set(Field::Password, creds::login_account(&target), &f.password) {
+            if let Err(e) = creds::set(Field::Password, creds::login_account(&target), &f.password)
+            {
                 self.status = format!("cannot remember password: {e}");
             }
         }
         if !f.key_passphrase.is_empty() {
-            if let Err(e) = creds::set(Field::Passphrase, &creds::key_account(&target), &f.key_passphrase) {
+            if let Err(e) = creds::set(
+                Field::Passphrase,
+                &creds::key_account(&target),
+                &f.key_passphrase,
+            ) {
                 self.status = format!("cannot remember key passphrase: {e}");
             }
         }
@@ -1253,7 +1468,10 @@ fn cell_colors(cell: &Cell, scheme: Option<&Scheme>) -> (egui::Color32, egui::Co
 /// the application enabled bracketed paste mode, wrap it so vim/readline treat
 /// it as one blob instead of executing embedded newlines.
 fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r");
+    let text = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r");
     if bracketed {
         let mut b = b"\x1b[200~".to_vec();
         b.extend_from_slice(text.as_bytes());
@@ -1266,7 +1484,11 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 
 /// Read the OS clipboard; a fresh handle per call keeps it simple and safe.
 fn clipboard_text() -> Option<String> {
-    arboard::Clipboard::new().ok()?.get_text().ok().filter(|s| !s.is_empty())
+    arboard::Clipboard::new()
+        .ok()?
+        .get_text()
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 /// Copy the current selection (if any) to the clipboard.
@@ -1287,7 +1509,11 @@ fn copy_selection(sess: &Session, ui: &egui::Ui) {
         let (start, end) = match kind {
             SelKind::Stream => (
                 if y == ay { ax } else { 0 },
-                if y == by { bx } else { line.len().saturating_sub(1) },
+                if y == by {
+                    bx
+                } else {
+                    line.len().saturating_sub(1)
+                },
             ),
             SelKind::Rect => (ax, bx),
         };
@@ -1470,6 +1696,8 @@ fn key_bytes(key: egui::Key, mods: egui::Modifiers, app_cursor: bool) -> Option<
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Only the SFTP file list accepts a drop; re-published by `draw_sftp`.
+        drag_out::clear_drop_zone();
         self.poll_reconnects(ctx);
         self.drain_events(ctx);
         let status = self
@@ -1569,8 +1797,7 @@ impl eframe::App for App {
                         }
                     });
                 if selected != self.cfg.defaults.scheme.clone().unwrap_or(default_scheme) {
-                    self.cfg.defaults.scheme =
-                        (selected != "PuTTY default").then_some(selected);
+                    self.cfg.defaults.scheme = (selected != "PuTTY default").then_some(selected);
                     let _ = self.cfg.save();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1594,10 +1821,7 @@ impl eframe::App for App {
                         let dark_mode = ui.visuals().dark_mode;
                         for t in &self.tabs {
                             let selected = self.active_tab == Some(t.id);
-                            let connected = t
-                                .session
-                                .as_ref()
-                                .is_some_and(|s| s.connected);
+                            let connected = t.session.as_ref().is_some_and(|s| s.connected);
                             let label = if dark_mode {
                                 let color = if connected {
                                     egui::Color32::from_rgb(140, 220, 140)
@@ -1695,9 +1919,7 @@ impl eframe::App for App {
                         keepalive_secs: s
                             .keepalive_secs
                             .unwrap_or(self.cfg.defaults.keepalive_secs),
-                        keepalive_max: s
-                            .keepalive_max
-                            .unwrap_or(self.cfg.defaults.keepalive_max),
+                        keepalive_max: s.keepalive_max.unwrap_or(self.cfg.defaults.keepalive_max),
                         key_passphrase: String::new(),
                         shell_token: s.shell_token.clone().unwrap_or_default(),
                         auto_reconnect: s.reconnect.map(|p| p.enabled).unwrap_or(true),
@@ -1737,10 +1959,14 @@ impl eframe::App for App {
                 return;
             };
             let font_size = self.cfg.defaults.terminal.font_size;
+            let hwnd = self.hwnd;
             let history = &self.history;
-            let active_scheme = self.cfg.defaults.scheme.as_deref().and_then(|name| {
-                self.schemes.iter().find(|s| s.name == name)
-            });
+            let active_scheme = self
+                .cfg
+                .defaults
+                .scheme
+                .as_deref()
+                .and_then(|name| self.schemes.iter().find(|s| s.name == name));
             let tab = &mut self.tabs[idx];
             let host = tab.title.clone();
             let view = tab.view;
@@ -1751,7 +1977,7 @@ impl eframe::App for App {
                         draw_terminal(sess, &host, font_size, ui, history, active_scheme)
                     }
                     ViewMode::Sftp => {
-                        let actions = sftp_ui::draw_sftp(ui, &mut sess.sftp);
+                        let actions = sftp_ui::draw_sftp(ui, &mut sess.sftp, hwnd);
                         if !actions.is_empty() {
                             pending_sftp = Some((tab_id, actions));
                         }
@@ -1809,7 +2035,9 @@ impl eframe::App for App {
                             ui.end_row();
                             ui.label("TOTP seed");
                             ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut self.form.totp).password(true));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.form.totp).password(true),
+                                );
                                 ui.label(
                                     egui::RichText::new("(base32 or otpauth:// URI)")
                                         .small()
@@ -1836,8 +2064,7 @@ impl eframe::App for App {
                             ui.end_row();
                             ui.label("Keepalive interval (s)");
                             ui.add(
-                                egui::DragValue::new(&mut self.form.keepalive_secs)
-                                    .range(5..=3600),
+                                egui::DragValue::new(&mut self.form.keepalive_secs).range(5..=3600),
                             );
                             ui.end_row();
                             ui.label("Keepalive max misses");
@@ -1885,15 +2112,14 @@ impl eframe::App for App {
                     .default_width(380.0)
                     .show(ctx, |ui| {
                         ui.label("Password (leave empty if the server accepts your key):");
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut d.text).password(true),
-                        );
-                        if resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        {
+                        let resp = ui.add(egui::TextEdit::singleline(&mut d.text).password(true));
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             submit = true;
                         }
-                        ui.checkbox(&mut d.remember, "Remember password (Windows Credential Manager, encrypted)");
+                        ui.checkbox(
+                            &mut d.remember,
+                            "Remember password (Windows Credential Manager, encrypted)",
+                        );
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button("Connect").clicked() {
@@ -1910,10 +2136,18 @@ impl eframe::App for App {
             }
             match self.pw_dialog.take() {
                 Some(d) if submit => {
-                    let pw = if d.text.is_empty() { None } else { Some(d.text) };
+                    let pw = if d.text.is_empty() {
+                        None
+                    } else {
+                        Some(d.text)
+                    };
                     if let Some(p) = &pw {
                         if d.remember {
-                            match creds::set(Field::Password, creds::login_account(&d.profile.target()), p) {
+                            match creds::set(
+                                Field::Password,
+                                creds::login_account(&d.profile.target()),
+                                p,
+                            ) {
                                 Ok(()) => self.stored_pw_target = None,
                                 Err(e) => {
                                     self.status = format!("cannot remember password: {e}");
@@ -1991,10 +2225,7 @@ impl eframe::App for App {
                         }
                         if st.enabled {
                             ui.separator();
-                            ui.checkbox(
-                                &mut d.remember,
-                                "Remember this vault on this machine",
-                            );
+                            ui.checkbox(&mut d.remember, "Remember this vault on this machine");
                             ui.label(
                                 egui::RichText::new(
                                     "Stores the vault key in the OS credential store: anyone \
@@ -2058,8 +2289,9 @@ impl eframe::App for App {
                         vault::lock();
                         Ok("vault locked".into())
                     }
-                    "change" => vault::change_master(&old, &new)
-                        .map(|()| "master password changed".into()),
+                    "change" => {
+                        vault::change_master(&old, &new).map(|()| "master password changed".into())
+                    }
                     "remember" => match vault::dek() {
                         Some(k) => creds::vault_dek_save(k)
                             .map(|()| "this machine will unlock the vault automatically".into()),
@@ -2097,10 +2329,7 @@ impl eframe::App for App {
                 .open(&mut open)
                 .default_width(460.0)
                 .show(ctx, |ui| {
-                    ui.label(format!(
-                        "Host: {}:{}",
-                        d.request.host, d.request.port
-                    ));
+                    ui.label(format!("Host: {}:{}", d.request.host, d.request.port));
                     ui.label(format!("Key type: {}", d.request.key_type));
                     ui.label("SHA256 fingerprint:");
                     ui.monospace(&d.request.fingerprint);
@@ -2147,391 +2376,454 @@ fn draw_terminal(
     scheme: Option<&Scheme>,
 ) {
     let font = egui::FontId::monospace(font_size);
-        let (cw, ch) = {
-            let g = ui
-                .painter()
-                .layout_no_wrap("M".to_owned(), font.clone(), egui::Color32::WHITE);
-            (g.size().x.max(1.0), g.size().y.max(1.0))
+    let (cw, ch) = {
+        let g = ui
+            .painter()
+            .layout_no_wrap("M".to_owned(), font.clone(), egui::Color32::WHITE);
+        (g.size().x.max(1.0), g.size().y.max(1.0))
+    };
+    let (cols, rows) = sess.screen.size();
+
+    // Resize the emulator when the panel no longer fits the grid.
+    let avail = ui.available_size();
+    let fit_cols = ((avail.x / cw).floor() as usize).clamp(20, 400);
+    let fit_rows = ((avail.y / ch).floor() as usize).clamp(5, 200);
+    if fit_cols != cols || fit_rows != rows {
+        sess.screen.resize(fit_cols as u16, fit_rows as u16);
+        let _ = sess.input.send(InputMsg::Resize {
+            cols: fit_cols as u16,
+            rows: fit_rows as u16,
+        });
+    }
+    let (cols, rows) = sess.screen.size();
+
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(cols as f32 * cw, rows as f32 * ch),
+        egui::Sense::click_and_drag(),
+    );
+    let painter = ui.painter_at(rect);
+    let base_bg = scheme.map_or(egui::Color32::from_rgb(12, 12, 12), |s| s.background);
+    painter.rect_filled(rect, 0.0, base_bg);
+
+    // scrollback offset: 0 = live screen
+    let scroll = sess.scroll.min(sess.screen.scrollback_len());
+    let total_rows = sess.screen.scrollback_len() + rows;
+    let first = total_rows.saturating_sub(rows + scroll);
+    for y in 0..rows {
+        let abs = first + y;
+        let line: &[Cell] = if abs < sess.screen.scrollback_len() {
+            sess.screen.scrollback_line(abs).unwrap_or(&[])
+        } else {
+            sess.screen.line(abs - sess.screen.scrollback_len())
         };
-        let (cols, rows) = sess.screen.size();
-
-        // Resize the emulator when the panel no longer fits the grid.
-        let avail = ui.available_size();
-        let fit_cols = ((avail.x / cw).floor() as usize).clamp(20, 400);
-        let fit_rows = ((avail.y / ch).floor() as usize).clamp(5, 200);
-        if fit_cols != cols || fit_rows != rows {
-            sess.screen.resize(fit_cols as u16, fit_rows as u16);
-            let _ = sess.input.send(InputMsg::Resize {
-                cols: fit_cols as u16,
-                rows: fit_rows as u16,
-            });
-        }
-        let (cols, rows) = sess.screen.size();
-
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(cols as f32 * cw, rows as f32 * ch),
-            egui::Sense::click_and_drag(),
-        );
-        let painter = ui.painter_at(rect);
-        let base_bg = scheme.map_or(egui::Color32::from_rgb(12, 12, 12), |s| s.background);
-        painter.rect_filled(rect, 0.0, base_bg);
-
-        // scrollback offset: 0 = live screen
-        let scroll = sess.scroll.min(sess.screen.scrollback_len());
-        let total_rows = sess.screen.scrollback_len() + rows;
-        let first = total_rows.saturating_sub(rows + scroll);
-        for y in 0..rows {
-            let abs = first + y;
-            let line: &[Cell] = if abs < sess.screen.scrollback_len() {
-                sess.screen.scrollback_line(abs).unwrap_or(&[])
-            } else {
-                sess.screen.line(abs - sess.screen.scrollback_len())
-            };
-            for (x, cell) in line.iter().enumerate().take(cols) {
-                if cell.width == 0 {
-                    continue; // right half of a wide char
-                }
-                let (fg, bg) = cell_colors(cell, scheme);
-                let pos = egui::pos2(rect.left() + x as f32 * cw, rect.top() + y as f32 * ch);
-                if bg != base_bg {
-                    painter.rect_filled(egui::Rect::from_min_size(pos, egui::vec2(cw, ch)), 0.0, bg);
-                }
-                if cell.ch != ' ' {
-                    painter.text(
-                        pos,
-                        egui::Align2::LEFT_TOP,
-                        cell.ch.to_string(),
-                        font.clone(),
-                        fg,
-                    );
-                }
+        for (x, cell) in line.iter().enumerate().take(cols) {
+            if cell.width == 0 {
+                continue; // right half of a wide char
             }
-        }
-
-        // selection highlight
-        if let Some(((x0, y0), (x1, y1), kind)) = sess.selection {
-            let (ax, ay, bx, by) = if (y0, x0) <= (y1, x1) {
-                (x0, y0, x1, y1)
-            } else {
-                (x1, y1, x0, y0)
-            };
-            for y in ay..=by {
-                let (start, end) = match kind {
-                    SelKind::Stream => (
-                        if y == ay { ax } else { 0 },
-                        if y == by { bx } else { cols - 1 },
-                    ),
-                    SelKind::Rect => (ax, bx),
-                };
-                let r = egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + start as f32 * cw, rect.top() + y as f32 * ch),
-                    egui::pos2(
-                        rect.left() + (end + 1) as f32 * cw,
-                        rect.top() + (y + 1) as f32 * ch,
-                    ),
+            let (fg, bg) = cell_colors(cell, scheme);
+            let pos = egui::pos2(rect.left() + x as f32 * cw, rect.top() + y as f32 * ch);
+            if bg != base_bg {
+                painter.rect_filled(egui::Rect::from_min_size(pos, egui::vec2(cw, ch)), 0.0, bg);
+            }
+            if cell.ch != ' ' {
+                painter.text(
+                    pos,
+                    egui::Align2::LEFT_TOP,
+                    cell.ch.to_string(),
+                    font.clone(),
+                    fg,
                 );
-                painter.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(90, 140, 220, 90));
             }
         }
+    }
 
-        // cursor
-        if scroll == 0 && sess.screen.cursor().visible {
-            let c = sess.screen.cursor();
-            let pos = egui::pos2(rect.left() + c.col as f32 * cw, rect.top() + c.row as f32 * ch);
+    // selection highlight
+    if let Some(((x0, y0), (x1, y1), kind)) = sess.selection {
+        let (ax, ay, bx, by) = if (y0, x0) <= (y1, x1) {
+            (x0, y0, x1, y1)
+        } else {
+            (x1, y1, x0, y0)
+        };
+        for y in ay..=by {
+            let (start, end) = match kind {
+                SelKind::Stream => (
+                    if y == ay { ax } else { 0 },
+                    if y == by { bx } else { cols - 1 },
+                ),
+                SelKind::Rect => (ax, bx),
+            };
+            let r = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + start as f32 * cw, rect.top() + y as f32 * ch),
+                egui::pos2(
+                    rect.left() + (end + 1) as f32 * cw,
+                    rect.top() + (y + 1) as f32 * ch,
+                ),
+            );
             painter.rect_filled(
-                egui::Rect::from_min_size(pos, egui::vec2(cw, ch)),
+                r,
                 0.0,
-                scheme
-                    .map(|s| s.cursor.gamma_multiply(0.6))
-                    .unwrap_or(egui::Color32::from_rgba_unmultiplied(200, 200, 200, 110)),
+                egui::Color32::from_rgba_unmultiplied(90, 140, 220, 90),
             );
         }
+    }
 
-        // ---- inline command suggestion: dim continuation of the current line
-        sess.ghost = None;
-        if scroll == 0 && sess.screen.at_prompt() && sess.selection.is_none() {
-            let c = sess.screen.cursor();
-            if let Some(row) = sess.prompt_row {
-                if row == c.row && c.col >= sess.prompt_col {
-                    let line = sess.screen.line_text(c.row);
-                    let prefix: String = line
-                        .chars()
-                        .skip(sess.prompt_col)
-                        .take(c.col - sess.prompt_col)
-                        .collect();
-                    if let Some(entry) = history.suggest(&prefix, host, 1).first() {
-                        if entry.command.len() > prefix.len() {
-                            let rest = entry.command[prefix.len()..].to_string();
-                            let pos = egui::pos2(rect.left() + c.col as f32 * cw, rect.top() + c.row as f32 * ch);
-                            painter.text(
-                                pos,
-                                egui::Align2::LEFT_TOP,
-                                &rest,
-                                font.clone(),
-                                egui::Color32::from_rgba_unmultiplied(180, 180, 180, 110),
-                            );
-                            sess.ghost = Some(rest);
-                        }
+    // cursor
+    if scroll == 0 && sess.screen.cursor().visible {
+        let c = sess.screen.cursor();
+        let pos = egui::pos2(
+            rect.left() + c.col as f32 * cw,
+            rect.top() + c.row as f32 * ch,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_size(pos, egui::vec2(cw, ch)),
+            0.0,
+            scheme
+                .map(|s| s.cursor.gamma_multiply(0.6))
+                .unwrap_or(egui::Color32::from_rgba_unmultiplied(200, 200, 200, 110)),
+        );
+    }
+
+    // ---- inline command suggestion: dim continuation of the current line
+    sess.ghost = None;
+    if scroll == 0 && sess.screen.at_prompt() && sess.selection.is_none() {
+        let c = sess.screen.cursor();
+        if let Some(row) = sess.prompt_row {
+            if row == c.row && c.col >= sess.prompt_col {
+                let line = sess.screen.line_text(c.row);
+                let prefix: String = line
+                    .chars()
+                    .skip(sess.prompt_col)
+                    .take(c.col - sess.prompt_col)
+                    .collect();
+                if let Some(entry) = history.suggest(&prefix, host, 1).first() {
+                    if entry.command.len() > prefix.len() {
+                        let rest = entry.command[prefix.len()..].to_string();
+                        let pos = egui::pos2(
+                            rect.left() + c.col as f32 * cw,
+                            rect.top() + c.row as f32 * ch,
+                        );
+                        painter.text(
+                            pos,
+                            egui::Align2::LEFT_TOP,
+                            &rest,
+                            font.clone(),
+                            egui::Color32::from_rgba_unmultiplied(180, 180, 180, 110),
+                        );
+                        sess.ghost = Some(rest);
                     }
                 }
             }
         }
+    }
 
-        // ---- input
-        if resp.clicked() || resp.secondary_clicked() || resp.middle_clicked() {
-            resp.request_focus();
-        }
-        let focused = resp.has_focus();
-        if focused {
-            // egui reserves Tab (focus navigation), Escape (drop focus) and
-            // the arrow keys (cardinal focus movement) for itself, which makes
-            // a terminal useless: Tab never completes, and pressing Esc in vim
-            // silently removes keyboard focus from the terminal widget. Lock
-            // them to this widget — it is a terminal, they are terminal keys.
-            ui.memory_mut(|m| {
-                m.set_focus_lock_filter(
-                    resp.id,
-                    egui::EventFilter {
-                        tab: true,
-                        escape: true,
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                    },
-                );
-            });
-        }
-        let modes = sess.screen.modes();
-        let app_cursor = modes.app_cursor_keys;
-        let bracketed_paste = modes.bracketed_paste;
-        // The application asked for mouse events (vim `mouse=a`, htop, mc, …).
-        // Shift bypasses it back to local selection, like PuTTY/xterm.
-        let mouse_reporting = modes.mouse_btn || modes.mouse_btn_event || modes.mouse_any;
-        let cur_mods = ui.input(|i| i.modifiers);
-        let events = ui.input(|i| i.events.clone());
-        for ev in events {
-            match ev {
-                egui::Event::Text(t) if focused => {
-                    sess.ghost = None;
-                    // Alt+char is the Meta prefix (Alt-b/Alt-f word jump in
-                    // readline). AltGr reports ctrl+alt, so exclude it.
-                    let bytes = if cur_mods.alt && !cur_mods.ctrl {
-                        let mut b = vec![0x1b];
-                        b.extend_from_slice(&t.into_bytes());
-                        b
+    // ---- input
+    if resp.clicked() || resp.secondary_clicked() || resp.middle_clicked() {
+        resp.request_focus();
+    }
+    let focused = resp.has_focus();
+    if focused {
+        // egui reserves Tab (focus navigation), Escape (drop focus) and
+        // the arrow keys (cardinal focus movement) for itself, which makes
+        // a terminal useless: Tab never completes, and pressing Esc in vim
+        // silently removes keyboard focus from the terminal widget. Lock
+        // them to this widget — it is a terminal, they are terminal keys.
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                resp.id,
+                egui::EventFilter {
+                    tab: true,
+                    escape: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                },
+            );
+        });
+    }
+    let modes = sess.screen.modes();
+    let app_cursor = modes.app_cursor_keys;
+    let bracketed_paste = modes.bracketed_paste;
+    // The application asked for mouse events (vim `mouse=a`, htop, mc, …).
+    // Shift bypasses it back to local selection, like PuTTY/xterm.
+    let mouse_reporting = modes.mouse_btn || modes.mouse_btn_event || modes.mouse_any;
+    let cur_mods = ui.input(|i| i.modifiers);
+    let events = ui.input(|i| i.events.clone());
+    for ev in events {
+        match ev {
+            egui::Event::Text(t) if focused => {
+                sess.ghost = None;
+                // Alt+char is the Meta prefix (Alt-b/Alt-f word jump in
+                // readline). AltGr reports ctrl+alt, so exclude it.
+                let bytes = if cur_mods.alt && !cur_mods.ctrl {
+                    let mut b = vec![0x1b];
+                    b.extend_from_slice(&t.into_bytes());
+                    b
+                } else {
+                    t.into_bytes()
+                };
+                let _ = sess.input.send(InputMsg::Data(bytes));
+            }
+            // IME commits (Chinese/Japanese/…) arrive here, not as Text.
+            egui::Event::Ime(egui::ImeEvent::Commit(t)) if focused => {
+                sess.ghost = None;
+                let _ = sess.input.send(InputMsg::Data(t.into_bytes()));
+            }
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if focused => {
+                if modifiers.ctrl && modifiers.shift {
+                    if key == egui::Key::C {
+                        copy_selection(sess, ui);
+                    }
+                    continue;
+                }
+                // Ctrl+V: egui only synthesizes Paste for Shift+Insert on
+                // Windows, so intercept Ctrl+V and paste ourselves.
+                if modifiers.ctrl && !modifiers.shift && key == egui::Key::V {
+                    if let Some(text) = clipboard_text() {
+                        let _ = sess
+                            .input
+                            .send(InputMsg::Data(paste_bytes(&text, bracketed_paste)));
+                    }
+                    continue;
+                }
+                // Ctrl+C: copy the selection when there is one (Windows
+                // Terminal convention); with no selection it still sends
+                // ^C to the shell.
+                if modifiers.ctrl && !modifiers.shift && key == egui::Key::C {
+                    if sess.selection.is_some() {
+                        copy_selection(sess, ui);
                     } else {
-                        t.into_bytes()
-                    };
-                    let _ = sess.input.send(InputMsg::Data(bytes));
+                        let _ = sess.input.send(InputMsg::Data(vec![0x03]));
+                    }
+                    continue;
                 }
-                // IME commits (Chinese/Japanese/…) arrive here, not as Text.
-                egui::Event::Ime(egui::ImeEvent::Commit(t)) if focused => {
-                    sess.ghost = None;
-                    let _ = sess.input.send(InputMsg::Data(t.into_bytes()));
-                }
-                egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if focused => {
-                    if modifiers.ctrl && modifiers.shift {
-                        if key == egui::Key::C {
-                            copy_selection(sess, ui);
-                        }
-                        continue;
-                    }
-                    // Ctrl+V: egui only synthesizes Paste for Shift+Insert on
-                    // Windows, so intercept Ctrl+V and paste ourselves.
-                    if modifiers.ctrl && !modifiers.shift && key == egui::Key::V {
-                        if let Some(text) = clipboard_text() {
-                            let _ = sess
-                                .input
-                                .send(InputMsg::Data(paste_bytes(&text, bracketed_paste)));
-                        }
-                        continue;
-                    }
-                    // Ctrl+C: copy the selection when there is one (Windows
-                    // Terminal convention); with no selection it still sends
-                    // ^C to the shell.
-                    if modifiers.ctrl && !modifiers.shift && key == egui::Key::C {
-                        if sess.selection.is_some() {
-                            copy_selection(sess, ui);
-                        } else {
-                            let _ = sess.input.send(InputMsg::Data(vec![0x03]));
-                        }
-                        continue;
-                    }
-                    // Shift+PageUp/PageDown: local scrollback, like PuTTY.
-                    if modifiers.shift && !modifiers.ctrl {
-                        match key {
-                            egui::Key::PageUp => {
-                                let max = sess.screen.scrollback_len() as i64;
-                                sess.scroll =
-                                    (sess.scroll as i64 + sess.screen.size().1 as i64).clamp(0, max)
-                                        as usize;
-                                continue;
-                            }
-                            egui::Key::PageDown => {
-                                sess.scroll = sess
-                                    .scroll
-                                    .saturating_sub(sess.screen.size().1);
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                    // Accept the dim suggestion with Right or End, like Motty.
-                    let ghost = sess.ghost.take();
-                    if let Some(text) = ghost.as_ref() {
-                        let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd;
-                        if plain && matches!(key, egui::Key::ArrowRight | egui::Key::End) {
-                            let _ = sess.input.send(InputMsg::Data(text.as_bytes().to_vec()));
+                // Shift+PageUp/PageDown: local scrollback, like PuTTY.
+                if modifiers.shift && !modifiers.ctrl {
+                    match key {
+                        egui::Key::PageUp => {
+                            let max = sess.screen.scrollback_len() as i64;
+                            sess.scroll = (sess.scroll as i64 + sess.screen.size().1 as i64)
+                                .clamp(0, max) as usize;
                             continue;
                         }
-                    }
-                    sess.ghost = ghost;
-                    if let Some(bytes) = key_bytes(key, modifiers, app_cursor) {
-                        let _ = sess.input.send(InputMsg::Data(bytes));
+                        egui::Key::PageDown => {
+                            sess.scroll = sess.scroll.saturating_sub(sess.screen.size().1);
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
-                // Windows: Ctrl+Insert. Paste comes through on Shift+Insert.
-                egui::Event::Copy if focused => copy_selection(sess, ui),
-                egui::Event::Paste(s) if focused => {
-                    let _ = sess
-                        .input
-                        .send(InputMsg::Data(paste_bytes(&s, bracketed_paste)));
+                // Accept the dim suggestion with Right or End, like Motty.
+                let ghost = sess.ghost.take();
+                if let Some(text) = ghost.as_ref() {
+                    let plain =
+                        !modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd;
+                    if plain && matches!(key, egui::Key::ArrowRight | egui::Key::End) {
+                        let _ = sess.input.send(InputMsg::Data(text.as_bytes().to_vec()));
+                        continue;
+                    }
                 }
-                _ => {}
+                sess.ghost = ghost;
+                if let Some(bytes) = key_bytes(key, modifiers, app_cursor) {
+                    let _ = sess.input.send(InputMsg::Data(bytes));
+                }
+            }
+            // Windows: Ctrl+Insert. Paste comes through on Shift+Insert.
+            egui::Event::Copy if focused => copy_selection(sess, ui),
+            egui::Event::Paste(s) if focused => {
+                let _ = sess
+                    .input
+                    .send(InputMsg::Data(paste_bytes(&s, bracketed_paste)));
+            }
+            _ => {}
+        }
+    }
+
+    // ---- mouse
+    let cell_at = |p: egui::Pos2| -> (usize, usize) {
+        let x = ((p.x - rect.left()) / cw).floor().max(0.0) as usize;
+        let y = ((p.y - rect.top()) / ch).floor().max(0.0) as usize;
+        (x.min(cols - 1), y.min(rows - 1))
+    };
+
+    if mouse_reporting && !cur_mods.shift {
+        // The remote application owns the mouse: forward raw events.
+        if resp.hovered() {
+            // wheel → buttons 64 (up) / 65 (down)
+            let delta = ui.input(|i| i.raw_scroll_delta.y);
+            if delta != 0.0 {
+                if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
+                    let steps = ((delta.abs() / ch).round() as usize).clamp(1, 10);
+                    let b = if delta > 0.0 { 64u8 } else { 65u8 };
+                    let c = cell_at(p);
+                    for _ in 0..steps {
+                        mouse_report(sess, b, c, false, cur_mods);
+                    }
+                }
+            }
+            // true press/release edges while the pointer is over the grid
+            for (btn, code) in [
+                (egui::PointerButton::Primary, 0u8),
+                (egui::PointerButton::Middle, 1u8),
+                (egui::PointerButton::Secondary, 2u8),
+            ] {
+                let (pos, pressed, released) = ui.input(|i| {
+                    (
+                        i.pointer.latest_pos(),
+                        i.pointer.button_pressed(btn),
+                        i.pointer.button_released(btn),
+                    )
+                });
+                if let Some(p) = pos {
+                    let c = cell_at(p);
+                    if pressed {
+                        mouse_report(sess, code, c, false, cur_mods);
+                    }
+                    if released {
+                        mouse_report(sess, code, c, true, cur_mods);
+                    }
+                }
             }
         }
-
-        // ---- mouse
-        let cell_at = |p: egui::Pos2| -> (usize, usize) {
-            let x = ((p.x - rect.left()) / cw).floor().max(0.0) as usize;
-            let y = ((p.y - rect.top()) / ch).floor().max(0.0) as usize;
-            (x.min(cols - 1), y.min(rows - 1))
-        };
-
-        if mouse_reporting && !cur_mods.shift {
-            // The remote application owns the mouse: forward raw events.
-            if resp.hovered() {
-                // wheel → buttons 64 (up) / 65 (down)
-                let delta = ui.input(|i| i.raw_scroll_delta.y);
-                if delta != 0.0 {
-                    if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
-                        let steps = ((delta.abs() / ch).round() as usize).clamp(1, 10);
-                        let b = if delta > 0.0 { 64u8 } else { 65u8 };
-                        let c = cell_at(p);
-                        for _ in 0..steps {
-                            mouse_report(sess, b, c, false, cur_mods);
-                        }
-                    }
-                }
-                // true press/release edges while the pointer is over the grid
-                for (btn, code) in [
-                    (egui::PointerButton::Primary, 0u8),
-                    (egui::PointerButton::Middle, 1u8),
-                    (egui::PointerButton::Secondary, 2u8),
-                ] {
-                    let (pos, pressed, released) = ui.input(|i| {
-                        (
-                            i.pointer.latest_pos(),
-                            i.pointer.button_pressed(btn),
-                            i.pointer.button_released(btn),
-                        )
-                    });
-                    if let Some(p) = pos {
-                        let c = cell_at(p);
-                        if pressed {
-                            mouse_report(sess, code, c, false, cur_mods);
-                        }
-                        if released {
-                            mouse_report(sess, code, c, true, cur_mods);
-                        }
-                    }
+        // motion: 1002 = while dragging, 1003 = all movement
+        if let Some(p) = resp.interact_pointer_pos() {
+            let c = cell_at(p);
+            let moved = sess.last_mouse != Some(c);
+            let dragging_motion = modes.mouse_btn_event && resp.dragged();
+            let free_motion = modes.mouse_any && (moved || resp.dragged());
+            if moved && (dragging_motion || free_motion) {
+                let b = if resp.dragged() { 32u8 } else { 35u8 };
+                mouse_report(sess, b, c, false, cur_mods);
+            }
+            if moved {
+                sess.last_mouse = Some(c);
+            }
+        }
+    } else {
+        // ---- local selection, PuTTY-style
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let cell = cell_at(pos);
+            if resp.drag_started() {
+                // Alt (or Ctrl+Alt) drag = rectangular selection, PuTTY-style
+                let kind = if cur_mods.alt {
+                    SelKind::Rect
+                } else {
+                    SelKind::Stream
+                };
+                sess.drag_anchor = Some((cell, kind));
+                sess.selection = Some((cell, cell, kind));
+            } else if resp.dragged() {
+                if let Some((a, kind)) = sess.drag_anchor {
+                    sess.selection = Some((a, cell, kind));
                 }
             }
-            // motion: 1002 = while dragging, 1003 = all movement
-            if let Some(p) = resp.interact_pointer_pos() {
-                let c = cell_at(p);
-                let moved = sess.last_mouse != Some(c);
-                let dragging_motion = modes.mouse_btn_event && resp.dragged();
-                let free_motion = modes.mouse_any && (moved || resp.dragged());
-                if moved && (dragging_motion || free_motion) {
-                    let b = if resp.dragged() { 32u8 } else { 35u8 };
-                    mouse_report(sess, b, c, false, cur_mods);
-                }
-                if moved {
-                    sess.last_mouse = Some(c);
-                }
+        }
+        if resp.drag_stopped() {
+            sess.drag_anchor = None;
+            // PuTTY (Windows) copies the selection as soon as it is made.
+            copy_selection(sess, ui);
+        }
+
+        // right-click pastes (PuTTY Windows default)
+        if resp.secondary_clicked() {
+            if let Some(text) = clipboard_text() {
+                let _ = sess
+                    .input
+                    .send(InputMsg::Data(paste_bytes(&text, bracketed_paste)));
             }
-        } else {
-            // ---- local selection, PuTTY-style
+        }
+        // middle-click / Shift+click extend the selection
+        if resp.middle_clicked() || (resp.clicked() && cur_mods.shift) {
+            if let (Some(((x0, y0), _, kind)), Some(pos)) =
+                (sess.selection, resp.interact_pointer_pos())
+            {
+                sess.selection = Some(((x0, y0), cell_at(pos), kind));
+            }
+        } else if resp.triple_clicked() {
+            // triple-click selects the whole row
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let (_, y) = cell_at(pos);
+                sess.selection = Some(((0, y), (cols - 1, y), SelKind::Stream));
+            }
+        } else if resp.double_clicked() {
+            // double-click selects the word under the cursor
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let (x, y) = cell_at(pos);
+                let (a, b) = sess.screen.word_span(y, x);
+                sess.selection = Some(((a, y), (b, y), SelKind::Stream));
+            }
+        } else if resp.clicked() && !cur_mods.shift {
+            // plain click: start a fresh single-cell selection
             if let Some(pos) = resp.interact_pointer_pos() {
                 let cell = cell_at(pos);
-                if resp.drag_started() {
-                    // Alt (or Ctrl+Alt) drag = rectangular selection, PuTTY-style
-                    let kind = if cur_mods.alt { SelKind::Rect } else { SelKind::Stream };
-                    sess.drag_anchor = Some((cell, kind));
-                    sess.selection = Some((cell, cell, kind));
-                } else if resp.dragged() {
-                    if let Some((a, kind)) = sess.drag_anchor {
-                        sess.selection = Some((a, cell, kind));
-                    }
-                }
+                sess.drag_anchor = Some((cell, SelKind::Stream));
+                sess.selection = Some((cell, cell, SelKind::Stream));
             }
-            if resp.drag_stopped() {
-                sess.drag_anchor = None;
-                // PuTTY (Windows) copies the selection as soon as it is made.
-                copy_selection(sess, ui);
-            }
+        }
+    }
 
-            // right-click pastes (PuTTY Windows default)
-            if resp.secondary_clicked() {
-                if let Some(text) = clipboard_text() {
-                    let _ =
-                        sess.input.send(InputMsg::Data(paste_bytes(&text, bracketed_paste)));
-                }
+    // ---- scrollback (local; skipped when the app consumes the wheel)
+    if resp.hovered() {
+        let delta = ui.input(|i| i.raw_scroll_delta.y);
+        if delta != 0.0 && (!mouse_reporting || cur_mods.shift) {
+            let step = (delta / ch).round() as i64;
+            let max = sess.screen.scrollback_len() as i64;
+            sess.scroll = ((sess.scroll as i64 + step).clamp(0, max)) as usize;
+        }
+    }
+}
+
+/// Bridges the SFTP actor's chunk channel to the blocking `Read` the drag-out
+/// `IStream` calls into. The OLE thread is allowed to block: Explorer waits on
+/// it while copying, and the bounded channel keeps memory flat.
+struct DragStream {
+    rx: tokio::sync::mpsc::Receiver<pt_core::sftp::StreamMsg>,
+    buf: Vec<u8>,
+    pos: usize,
+    done: bool,
+    /// Flipped on drop, so an abandoned copy stops the SFTP read.
+    cancel: Arc<AtomicBool>,
+}
+
+impl std::io::Read for DragStream {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            if self.done {
+                return Ok(0);
             }
-            // middle-click / Shift+click extend the selection
-            if resp.middle_clicked() || (resp.clicked() && cur_mods.shift) {
-                if let (Some(((x0, y0), _, kind)), Some(pos)) =
-                    (sess.selection, resp.interact_pointer_pos())
-                {
-                    sess.selection = Some(((x0, y0), cell_at(pos), kind));
+            match self.rx.blocking_recv() {
+                Some(pt_core::sftp::StreamMsg::Data(data)) => {
+                    self.buf = data;
+                    self.pos = 0;
                 }
-            } else if resp.triple_clicked() {
-                // triple-click selects the whole row
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let (_, y) = cell_at(pos);
-                    sess.selection = Some(((0, y), (cols - 1, y), SelKind::Stream));
+                Some(pt_core::sftp::StreamMsg::End) => {
+                    self.done = true;
+                    return Ok(0);
                 }
-            } else if resp.double_clicked() {
-                // double-click selects the word under the cursor
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let (x, y) = cell_at(pos);
-                    let (a, b) = sess.screen.word_span(y, x);
-                    sess.selection = Some(((a, y), (b, y), SelKind::Stream));
+                Some(pt_core::sftp::StreamMsg::Error(e)) => {
+                    self.done = true;
+                    return Err(std::io::Error::other(e));
                 }
-            } else if resp.clicked() && !cur_mods.shift {
-                // plain click: start a fresh single-cell selection
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let cell = cell_at(pos);
-                    sess.drag_anchor = Some((cell, SelKind::Stream));
-                    sess.selection = Some((cell, cell, SelKind::Stream));
+                None => {
+                    self.done = true;
+                    return Ok(0);
                 }
             }
         }
+        let n = (self.buf.len() - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
 
-        // ---- scrollback (local; skipped when the app consumes the wheel)
-        if resp.hovered() {
-            let delta = ui.input(|i| i.raw_scroll_delta.y);
-            if delta != 0.0 && (!mouse_reporting || cur_mods.shift) {
-                let step = (delta / ch).round() as i64;
-                let max = sess.screen.scrollback_len() as i64;
-                sess.scroll = ((sess.scroll as i64 + step).clamp(0, max)) as usize;
-            }
-        }
+impl Drop for DragStream {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -2546,14 +2838,23 @@ mod tests {
     fn control_keys_map_to_c0() {
         assert_eq!(kb(egui::Key::C, mods_ctrl(), false).unwrap(), vec![0x03]); // Ctrl-C
         assert_eq!(kb(egui::Key::D, mods_ctrl(), false).unwrap(), vec![0x04]); // Ctrl-D
-        assert_eq!(kb(egui::Key::Space, mods_ctrl(), false).unwrap(), vec![0x00]);
+        assert_eq!(
+            kb(egui::Key::Space, mods_ctrl(), false).unwrap(),
+            vec![0x00]
+        );
     }
 
     #[test]
     fn navigation_sequences() {
         let mods = egui::Modifiers::default();
-        assert_eq!(kb(egui::Key::ArrowUp, mods, false).unwrap(), b"\x1b[A".to_vec());
-        assert_eq!(kb(egui::Key::Delete, mods, false).unwrap(), b"\x1b[3~".to_vec());
+        assert_eq!(
+            kb(egui::Key::ArrowUp, mods, false).unwrap(),
+            b"\x1b[A".to_vec()
+        );
+        assert_eq!(
+            kb(egui::Key::Delete, mods, false).unwrap(),
+            b"\x1b[3~".to_vec()
+        );
         assert_eq!(kb(egui::Key::Enter, mods, false).unwrap(), b"\r".to_vec());
         assert_eq!(kb(egui::Key::Backspace, mods, false).unwrap(), vec![0x7f]);
         assert_eq!(kb(egui::Key::Escape, mods, false).unwrap(), vec![0x1b]);
@@ -2563,25 +2864,46 @@ mod tests {
     fn modified_keys() {
         let mods = egui::Modifiers::default();
         // Shift+Tab is backtab, not tab.
-        let shift = egui::Modifiers { shift: true, ..Default::default() };
-        assert_eq!(kb(egui::Key::Tab, shift, false).unwrap(), b"\x1b[Z".to_vec());
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            kb(egui::Key::Tab, shift, false).unwrap(),
+            b"\x1b[Z".to_vec()
+        );
         assert_eq!(kb(egui::Key::Tab, mods, false).unwrap(), b"\t".to_vec());
         // Ctrl+[ is ESC; Ctrl+] is GS; Ctrl+\ is FS.
-        assert_eq!(kb(egui::Key::OpenBracket, mods_ctrl(), false).unwrap(), vec![0x1b]);
-        assert_eq!(kb(egui::Key::CloseBracket, mods_ctrl(), false).unwrap(), vec![0x1d]);
-        assert_eq!(kb(egui::Key::Backslash, mods_ctrl(), false).unwrap(), vec![0x1c]);
+        assert_eq!(
+            kb(egui::Key::OpenBracket, mods_ctrl(), false).unwrap(),
+            vec![0x1b]
+        );
+        assert_eq!(
+            kb(egui::Key::CloseBracket, mods_ctrl(), false).unwrap(),
+            vec![0x1d]
+        );
+        assert_eq!(
+            kb(egui::Key::Backslash, mods_ctrl(), false).unwrap(),
+            vec![0x1c]
+        );
         // Modified arrows: Ctrl+Right = word jump, Alt+Up likewise.
         assert_eq!(
             kb(egui::Key::ArrowRight, mods_ctrl(), false).unwrap(),
             b"\x1b[1;5C".to_vec()
         );
-        let alt = egui::Modifiers { alt: true, ..Default::default() };
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
         assert_eq!(
             kb(egui::Key::ArrowUp, alt, false).unwrap(),
             b"\x1b[1;3A".to_vec()
         );
         // Alt+Backspace = ESC DEL (kill word).
-        assert_eq!(kb(egui::Key::Backspace, alt, false).unwrap(), b"\x1b\x7f".to_vec());
+        assert_eq!(
+            kb(egui::Key::Backspace, alt, false).unwrap(),
+            b"\x1b\x7f".to_vec()
+        );
     }
 
     #[test]
@@ -2595,13 +2917,19 @@ mod tests {
     }
 
     fn mods_ctrl() -> egui::Modifiers {
-        egui::Modifiers { ctrl: true, ..Default::default() }
+        egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn app_cursor_mode_changes_arrows() {
         let mods = egui::Modifiers::default();
-        assert_eq!(key_bytes(egui::Key::ArrowUp, mods, true).unwrap(), b"\x1bOA".to_vec());
+        assert_eq!(
+            key_bytes(egui::Key::ArrowUp, mods, true).unwrap(),
+            b"\x1bOA".to_vec()
+        );
     }
 
     #[test]
@@ -2647,7 +2975,10 @@ mod tests {
             _ => panic!("expected data"),
         }
         // release with Ctrl: button code 0 + 16
-        let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
         mouse_report(&sess, 0, (0, 0), true, ctrl);
         match rx.try_recv().unwrap() {
             InputMsg::Data(b) => assert_eq!(b, b"\x1b[<16;1;1m".to_vec()),

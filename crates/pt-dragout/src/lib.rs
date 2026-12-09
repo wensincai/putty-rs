@@ -1,9 +1,14 @@
-//! Drag a staged local file out of a window.
+//! Drag a staged local file out of a window, and take files dropped on it.
 //!
 //! egui has no concept of a native drag *source*, so the drop is handed to
 //! OLE: `DoDragDrop` with an `IDropSource` and an `IDataObject` that
 //! advertises `CF_HDROP`. That is the same mechanism Explorer uses, so the
 //! drop target gets real file paths and does the copy itself.
+//!
+//! Incoming drags need the opposite half: an `IDropTarget` of our own, because
+//! winit's discards the drop point (`DragEnter` receives `_pt` unused) and only
+//! accepts the whole window — see [`droptarget`] for why that made the SFTP
+//! panel unusable.
 //!
 //! The OLE loop pumps window messages, so it runs on its own single-use STA
 //! thread: running it on the UI thread could re-enter the host's event loop
@@ -12,10 +17,210 @@
 //! Remote files are staged in [`cache_dir`] first — the shell copies from a
 //! real path, so the file has to exist before the drag starts.
 //!
+//! Drag duration is the problem with staging: the OLE drag can only start
+//! while the button is still held, so a slow download would end the gesture
+//! before the file exists. [`start_virtual`] therefore advertises the file as
+//! a *virtual* file (`FileGroupDescriptorW` + `FileContents`): the drag starts
+//! immediately, and the drop target pulls bytes through an `IStream` while the
+//! download is still running.
+//!
 //! The FFI lives here rather than in `pt-gui` so the GUI crate can keep
 //! `#![forbid(unsafe_code)]`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[cfg(windows)]
+mod droptarget;
+#[cfg(windows)]
+mod probe;
+#[cfg(windows)]
+mod vfile;
+
+/// A rectangle in *physical* client pixels.
+///
+/// egui works in logical points, OLE in client pixels; every drop test happens
+/// in the latter so the two never disagree about where the cursor is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+/// What the native drop target saw since the last call.
+///
+/// `hovering` is `Some(count)` for the whole duration of a drag, so the UI can
+/// draw a highlight; `dropped` is drained once, so an upload is never started
+/// twice.
+#[derive(Debug, Default)]
+pub struct DropPoll {
+    pub hovering: Option<usize>,
+    pub inside: bool,
+    pub dropped: Vec<PathBuf>,
+    pub dropped_inside: bool,
+}
+
+/// True when the process runs with an elevated token.
+///
+/// Windows will not deliver a drag from a normal-integrity Explorer to an
+/// elevated window: OLE never calls the drop target and the source draws the
+/// "no entry" cursor. Nothing can be fixed on this side of the boundary — the
+/// user has to start the app without elevation.
+pub fn running_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        probe::is_elevated()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Replace winit's own OLE drop target with one that reports the drop point.
+///
+/// Without this the window only tells egui *that* files are over it, never
+/// *where*, and a drag over the file list is indistinguishable from a drag
+/// over the terminal.
+pub fn install_drop_target(hwnd: isize) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        droptarget::install(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        Err("a native drop target is only implemented on Windows".into())
+    }
+}
+
+/// Register the function the drop target calls to ask for a redraw.
+pub fn set_repaint_hook(f: impl Fn() + Send + Sync + 'static) {
+    #[cfg(windows)]
+    droptarget::set_repaint_hook(f);
+    #[cfg(not(windows))]
+    {
+        let _ = f;
+    }
+}
+
+/// Refuse drops until the next [`set_drop_zone`] call.
+///
+/// Called at the top of every frame so a drag over the terminal is rejected
+/// even though the previous frame was the SFTP view. Pending drops are left
+/// alone: a refused drag never produces one.
+pub fn clear_drop_zone() {
+    #[cfg(windows)]
+    droptarget::clear_zone();
+}
+
+/// Publish the region that accepts drops (physical client pixels) and take
+/// whatever happened since the previous frame.
+///
+/// Returns `None` when no native target is installed, so the caller can fall
+/// back to egui's own hovered/dropped file lists (macOS, Linux).
+pub fn set_drop_zone(zone: Option<Rect>) -> Option<DropPoll> {
+    #[cfg(windows)]
+    {
+        droptarget::poll(zone)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = zone;
+        None
+    }
+}
+
+/// Cursor position relative to the client area of `hwnd`, in physical pixels.
+///
+/// Needed for *incoming* drags: winit's OLE drop target ignores the drop point
+/// and never emits a cursor move, so `egui`'s pointer position freezes for the
+/// whole drag. Ask Windows where the cursor really is.
+#[cfg(windows)]
+pub fn cursor_in_window(hwnd: isize) -> Option<(f64, f64)> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    // SAFETY: both calls just fill/convert a POINT we own.
+    unsafe {
+        let mut p = POINT::default();
+        GetCursorPos(&mut p).ok()?;
+        let ok = ScreenToClient(HWND(hwnd as *mut core::ffi::c_void), &mut p).as_bool();
+        ok.then_some((p.x as f64, p.y as f64))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn cursor_in_window(_hwnd: isize) -> Option<(f64, f64)> {
+    None
+}
+
+/// Append one diagnostic line to `%TEMP%\pt-dragout.log`.
+///
+/// The drag runs on its own OLE thread and release builds have no console, so
+/// a failing `DoDragDrop` would otherwise be completely silent.
+pub fn log(msg: impl AsRef<str>) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("pt-dragout.log");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "[{stamp}] {}", msg.as_ref());
+    }
+}
+
+/// Opens the byte source for one virtual file. Called by the shell when the
+/// user actually drops the file, so no network work happens on a cancelled
+/// drag.
+pub type OpenStream = Box<dyn std::io::Read + Send>;
+pub type OpenFn = Arc<dyn Fn() -> Result<OpenStream, String> + Send + Sync>;
+
+/// A file that does not exist locally yet.
+pub struct VirtualFile {
+    /// Name shown in Explorer and used for the copy target.
+    pub name: String,
+    /// Size in bytes; lets Explorer show a determinate progress bar.
+    pub size: Option<u64>,
+    /// A complete local copy, when one happens to be cached. Advertised as
+    /// `CF_HDROP` as well, so targets that do not understand virtual files
+    /// still get the real path.
+    pub cached: Option<PathBuf>,
+    /// Byte source, created on demand by the drop target.
+    pub open: OpenFn,
+}
+
+/// Start a drag whose bytes are produced while the drop target copies them.
+///
+/// Blocks until the user drops or cancels: OLE's drag loop only runs on a
+/// thread that owns a window with mouse capture, so this must be called from
+/// the UI thread with that window's HWND. Calling it on a worker thread hangs
+/// forever (the loop never receives a message), which is why there is no
+/// "window-less" variant.
+pub fn start_virtual_in_window(file: VirtualFile, hwnd: isize) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        vfile::start(file, hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (file, hwnd);
+        Err("virtual-file dragging is only implemented on Windows".into())
+    }
+}
 
 /// Staging directory for dragged-out files.
 pub fn cache_dir() -> PathBuf {
@@ -98,8 +303,8 @@ mod platform {
     /// a double-null-terminated UTF-16 path list, all inside one `HGLOBAL`
     /// that the drop target frees with `ReleaseStgMedium`.
     #[implement(IDataObject)]
-    struct FileList {
-        paths: Vec<PathBuf>,
+    pub(crate) struct FileList {
+        pub(crate) paths: Vec<PathBuf>,
     }
 
     impl FileList {

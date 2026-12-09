@@ -3718,6 +3718,7 @@ dependencies = [
  "pt-core",
  "pt-dragout",
  "pt-term",
+ "raw-window-handle",
  "rfd",
  "russh",
  "serde",

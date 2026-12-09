@@ -52,8 +52,15 @@ ${Using:StrFunc} UnStrRep
 !define MUI_WELCOMEPAGE_TITLE_3LINES
 !define MUI_COMPONENTSPAGE_SMALLDESC
 !define MUI_FINISHPAGE_TITLE_3LINES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\pt-gui.exe"
+; The installer runs elevated, so a plain `Exec` would hand the app an
+; administrator token — and Windows then refuses every drag from a normal
+; Explorer window (UIPI), which shows up as a "no entry" cursor with no drop
+; callback at all. Letting Explorer launch it keeps the app at normal integrity.
+; `MUI_FINISHPAGE_RUN` must exist (even empty) for the checkbox to appear;
+; `_FUNCTION` then decides how it starts.
+!define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "启动 putty-rs 图形界面"
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchApp
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE"
@@ -202,3 +209,11 @@ path_done:
   DeleteRegKey HKLM "${REG_APP_PATHS}"
   DeleteRegKey HKLM "${REG_UNINSTALL}"
 SectionEnd
+
+; ---- Finish page: start the app at normal integrity ----
+; `explorer.exe <exe>` is a double-click by the shell, so the process gets the
+; shell's token instead of the installer's elevated one. Without this, drops
+; from Explorer never reach the window (UIPI).
+Function LaunchApp
+  Exec 'explorer.exe "$INSTDIR\pt-gui.exe"'
+FunctionEnd

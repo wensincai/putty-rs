@@ -54,7 +54,9 @@ pub fn parse(name: &str, text: &str) -> Option<Scheme> {
         if line.is_empty() || line.starts_with('!') || line.starts_with('#') {
             continue;
         }
-        let Some((key, value)) = line.split_once(':') else { continue };
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
         let key = key.trim().trim_start_matches('*').trim_start_matches('.');
         let value = value.trim();
         match key {
@@ -114,9 +116,15 @@ mod tests {
     #[test]
     fn all_schemes_parse() {
         let schemes = all();
-        assert!(schemes.len() >= 190, "only {} schemes parsed", schemes.len());
+        assert!(
+            schemes.len() >= 190,
+            "only {} schemes parsed",
+            schemes.len()
+        );
         assert!(schemes.iter().any(|s| s.name == "Dracula"));
-        assert!(schemes.iter().all(|s| s.colors[0] != egui::Color32::TRANSPARENT));
+        assert!(schemes
+            .iter()
+            .all(|s| s.colors[0] != egui::Color32::TRANSPARENT));
     }
 
     #[test]

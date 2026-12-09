@@ -266,6 +266,12 @@ pub enum SftpCmd {
         local: PathBuf,
         atomic: bool,
     },
+    /// Stream a remote file to a drag-out `IStream` instead of a local file.
+    StreamFile {
+        remote: String,
+        tx: tokio::sync::mpsc::Sender<pt_core::sftp::StreamMsg>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    },
     Upload {
         op: u64,
         local: PathBuf,
@@ -723,6 +729,28 @@ pub async fn run_sftp_actor(
                 };
                 finish_transfer(&emit, &cancel, op, outcome);
             }
+            SftpCmd::StreamFile {
+                remote,
+                tx,
+                cancel: stream_cancel,
+            } => {
+                // No transfer row and no events: the drag thread owns this
+                // one. Errors go back through the stream so Explorer reports
+                // the copy as failed instead of hanging.
+                let Some(c) = ensure(&mut client, &handle, &emit).await else {
+                    let _ = tx
+                        .send(pt_core::sftp::StreamMsg::Error(
+                            "SFTP subsystem unavailable".into(),
+                        ))
+                        .await;
+                    continue;
+                };
+                if let Err(e) = c.get_stream(&remote, &tx, &stream_cancel).await {
+                    let _ = tx
+                        .send(pt_core::sftp::StreamMsg::Error(e.to_string()))
+                        .await;
+                }
+            }
             SftpCmd::Upload {
                 op,
                 local,
@@ -975,11 +1003,6 @@ pub struct SftpPanel {
     /// What an upload does when the remote file exists. Kept on the panel so
     /// the choice survives consecutive drops.
     pub conflict: ConflictPolicy,
-    /// Transfer id of a drag-out that is still staging the file locally.
-    pub pending_drag: Option<u64>,
-    /// A staged file waiting for the button to still be down so the shell
-    /// drag can start.
-    pub drag_ready: Option<PathBuf>,
     /// Whether the initial `home` request has been issued for this actor.
     /// Keeps plain terminal sessions from opening an unused SFTP channel.
     home_requested: bool,
@@ -1006,8 +1029,6 @@ impl Default for SftpPanel {
             dialog_input: String::new(),
             transfers: Vec::new(),
             conflict: ConflictPolicy::default(),
-            pending_drag: None,
-            drag_ready: None,
             home_requested: false,
             req: 0,
             op: 0,
@@ -1043,8 +1064,6 @@ impl SftpPanel {
         self.path_edit.clear();
         self.transfers.clear();
         self.dialog = None;
-        self.pending_drag = None;
-        self.drag_ready = None;
         self.home_requested = false;
     }
 
@@ -1155,32 +1174,15 @@ impl SftpPanel {
                     t.total = t.total.max(bytes);
                     t.state = TransferState::Done;
                 }
-                if self.pending_drag == Some(op) {
-                    self.pending_drag = None;
-                    if let Some(RetryJob::Download { local, .. }) = self
-                        .transfers
-                        .iter()
-                        .find(|t| t.id == op)
-                        .and_then(|t| t.retry.clone())
-                    {
-                        self.drag_ready = Some(local);
-                    }
-                }
             }
             SftpEvent::Failed { op, message } => {
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.id == op) {
                     t.state = TransferState::Failed(message);
                 }
-                if self.pending_drag == Some(op) {
-                    self.pending_drag = None;
-                }
             }
             SftpEvent::Cancelled { op } => {
                 if let Some(t) = self.transfers.iter_mut().find(|t| t.id == op) {
                     t.state = TransferState::Cancelled;
-                }
-                if self.pending_drag == Some(op) {
-                    self.pending_drag = None;
                 }
             }
             SftpEvent::Skipped { op } => {
@@ -1317,7 +1319,6 @@ pub enum SftpAction {
         mtime: Option<u32>,
     },
     /// The file is staged locally and the shell drag may take over.
-    StartDrag(PathBuf),
     /// Re-issue a failed transfer with only the items that did not arrive.
     Retry(u64),
     Mkdir(String),
@@ -1333,7 +1334,7 @@ pub enum SftpAction {
     Pick(PickKind),
 }
 
-pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
+pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel, hwnd: Option<isize>) -> Vec<SftpAction> {
     let mut actions = Vec::new();
     let ready = panel.tx.is_some();
     // First time the view is shown, ask the actor for the login directory.
@@ -1343,53 +1344,6 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
         panel.home_requested = true;
         panel.loading = true;
         actions.push(SftpAction::Home);
-    }
-
-    // Drag-and-drop is accepted only while the pointer is over the SFTP
-    // panel, so dragging a file onto the terminal never starts an upload by
-    // accident. `dropped_files` carries native paths on Windows/macOS/Linux.
-    let drop_area = ui.max_rect();
-    let accepting_drop = ready && panel.dialog.is_none();
-    let pointer_over = ui
-        .ctx()
-        .pointer_hover_pos()
-        .is_some_and(|p| drop_area.contains(p));
-    let hovering =
-        accepting_drop && pointer_over && ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-    let dropped: Vec<PathBuf> = if accepting_drop && pointer_over && !panel.cwd.is_empty() {
-        ui.ctx().input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        })
-    } else {
-        Vec::new()
-    };
-    if !dropped.is_empty() {
-        actions.push(SftpAction::UploadBatch {
-            roots: dropped,
-            remote_dir: panel.cwd.clone(),
-        });
-    }
-    if hovering {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
-    }
-
-    // A drag-out is staged locally first. The shell drag can only start while
-    // the button is still held; if the download outlived the gesture the file
-    // stays cached, so the next drag is instant.
-    if let Some(path) = panel.drag_ready.take() {
-        let still_down = ui.ctx().input(|i| i.pointer.primary_down());
-        if still_down {
-            actions.push(SftpAction::StartDrag(path));
-        } else {
-            panel.message = Some(format!(
-                "staged {} — drag it again to hand it to Explorer",
-                path.display()
-            ));
-        }
     }
 
     ui.horizontal(|ui| {
@@ -1420,20 +1374,12 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
             ui.label("loading…");
         }
     });
-    if hovering {
-        ui.label(
-            egui::RichText::new("Release to upload the dropped files and folders here")
-                .strong()
-                .color(ui.visuals().selection.bg_fill),
-        );
-    } else {
-        ui.label(
-            egui::RichText::new(
-                "Tip: drag files or folders from Explorer into this panel to upload; drag a file name out to copy it to Explorer.",
-            )
-            .weak(),
-        );
-    }
+    ui.label(
+        egui::RichText::new(
+            "Tip: drag files or folders from Explorer into this panel to upload; drag a file name out to copy it to Explorer.",
+        )
+        .weak(),
+    );
     ui.horizontal(|ui| {
         ui.label("If the remote file exists:");
         egui::ComboBox::from_id_salt("sftp-conflict")
@@ -1453,10 +1399,48 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
     if !ready {
         ui.label(egui::RichText::new("SFTP is not available for this connection yet.").weak());
     }
+    // Live progress belongs next to the status line, not in a box that keeps
+    // its height after the transfer finished. Only running rows show here;
+    // history moved into the "Transfers" button next to the action row.
+    if let Some(t) = panel
+        .transfers
+        .iter()
+        .find(|t| matches!(t.state, TransferState::Running))
+    {
+        let running = panel
+            .transfers
+            .iter()
+            .filter(|t| matches!(t.state, TransferState::Running))
+            .count();
+        let frac = transfer_fraction(t);
+        ui.horizontal(|ui| {
+            let mut bar = egui::ProgressBar::new(frac)
+                .desired_width(240.0)
+                .text(format!("{} {:.0}%", t.label, frac * 100.0));
+            if t.total == 0 {
+                bar = bar.animate(true);
+            }
+            ui.add(bar);
+            if let Some(d) = &t.detail {
+                ui.label(egui::RichText::new(d).weak());
+            }
+            if running > 1 {
+                ui.label(egui::RichText::new(format!("+{} more", running - 1)).weak());
+            }
+        });
+    }
     ui.separator();
 
+    // The file list is the only part that should grow with the window. The
+    // rows below it (action buttons, local/upload pickers, the optional rename
+    // dialog) are a fixed height, so reserve that instead of pinning the list
+    // to 260 px — which left dead space on a tall window and squeezed the list
+    // to eight rows on a short one while a permanent transfers box kept its
+    // 120 px.
+    let list_h = list_height(ui.available_height(), panel.dialog.is_some());
+
     egui::ScrollArea::vertical()
-        .max_height(260.0)
+        .max_height(list_h)
         .auto_shrink([false, false])
         // Drag-to-scroll would swallow the press-and-move that starts a
         // drag-out from a file row.
@@ -1483,8 +1467,7 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
                     // navigation shortcut, not a real remote entry.
                     if panel.cwd != "/" && !panel.cwd.is_empty() {
                         let r = ui.add(
-                            egui::Button::selectable(false, "[dir] ..")
-                                .sense(egui::Sense::click()),
+                            egui::Button::selectable(false, "[dir] ..").sense(egui::Sense::click()),
                         );
                         if r.double_clicked() {
                             actions.push(SftpAction::Up);
@@ -1525,6 +1508,10 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
                             actions.push(SftpAction::List(join_remote(&panel.cwd, &e.name)));
                         }
                         if r.drag_started() && !e.is_dir {
+                            pt_dragout::log(format!(
+                                "egui drag_started on {:?} (size {:?})",
+                                e.name, e.size
+                            ));
                             if let Some(name) = safe_name(&e.name) {
                                 actions.push(SftpAction::DragOut {
                                     remote: join_remote(&panel.cwd, &e.name),
@@ -1553,6 +1540,119 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
         });
 
     ui.separator();
+    // ---- dropping files from the desktop uploads into the current remote
+    // directory. The zone is the panel *as drawn this frame*, so a drop on the
+    // terminal above can never start an upload by accident.
+    // `dropped_files` carries native paths on Windows/macOS/Linux; folders are
+    // walked by the actor and re-created remotely.
+    //
+    // The accept decision and the cursor point come from our own OLE drop
+    // target on Windows: winit discards the drop point and never emits a
+    // cursor move, so egui's pointer freezes for the whole drag and every
+    // hover test would use a stale position (it also refused the whole window,
+    // which is what made Explorer show the “no entry” cursor).
+    let zone = ui.min_rect();
+    let can_accept = ready && panel.dialog.is_none();
+    let scale = ui.ctx().pixels_per_point();
+    let native = pt_dragout::set_drop_zone(if can_accept {
+        Some(pt_dragout::Rect {
+            x: zone.min.x * scale,
+            y: zone.min.y * scale,
+            w: zone.width() * scale,
+            h: zone.height() * scale,
+        })
+    } else {
+        None
+    });
+    let (hover_count, dropping_here, dropped, dropped_here) = match native {
+        Some(p) => (
+            p.hovering.unwrap_or(0),
+            p.hovering.is_some() && p.inside,
+            p.dropped,
+            p.dropped_inside,
+        ),
+        None => {
+            // egui fallback (macOS / Linux, or a drag target we could not
+            // install): winit reports the hovered files and only the cursor
+            // has to be sampled separately.
+            let dragging = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+            let cursor = if dragging {
+                let s = scale as f64;
+                hwnd.and_then(pt_dragout::cursor_in_window)
+                    .map(|(x, y)| egui::pos2((x / s) as f32, (y / s) as f32))
+                    .or_else(|| ui.ctx().pointer_hover_pos())
+            } else {
+                None
+            };
+            let over = can_accept && cursor.is_some_and(|p| zone.contains(p));
+            let (hovered, dropped) = ui.ctx().input(|i| {
+                (
+                    if over { i.raw.hovered_files.len() } else { 0 },
+                    i.raw
+                        .dropped_files
+                        .iter()
+                        .filter_map(|f| f.path.clone())
+                        .collect::<Vec<PathBuf>>(),
+                )
+            });
+            (hovered, over, dropped, over)
+        }
+    };
+    if hover_count > 0 && dropping_here {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+        let accent = egui::Color32::from_rgb(96, 165, 250);
+        ui.painter().rect_filled(
+            zone,
+            6.0,
+            egui::Color32::from_rgba_unmultiplied(96, 165, 250, 24),
+        );
+        ui.painter().rect_stroke(
+            zone,
+            6.0,
+            egui::Stroke::new(2.0_f32, accent),
+            egui::StrokeKind::Inside,
+        );
+        let target = if panel.cwd.is_empty() {
+            "current directory".to_string()
+        } else {
+            panel.cwd.clone()
+        };
+        ui.painter().text(
+            zone.center_top() + egui::vec2(0.0, 10.0),
+            egui::Align2::CENTER_TOP,
+            format!("release to upload {hover_count} item(s) → {target}"),
+            egui::FontId::proportional(14.0),
+            accent,
+        );
+    }
+    if !dropped.is_empty() {
+        // Logged unconditionally: a drop that lands on the terminal (or while
+        // the SFTP view is showing a dialog) is silently ignored, and this is
+        // the only trace of it.
+        pt_dragout::log(format!(
+            "drop: {} item(s) here={dropped_here} zone={zone:?} cwd={:?}",
+            dropped.len(),
+            panel.cwd
+        ));
+    }
+    if !dropped.is_empty() && dropped_here {
+        if panel.cwd.is_empty() {
+            panel.message = Some("connect first: no remote directory yet".into());
+        } else {
+            panel.message = Some(format!(
+                "uploading {} item(s) to {}",
+                dropped.len(),
+                panel.cwd
+            ));
+            actions.push(SftpAction::UploadBatch {
+                roots: dropped,
+                remote_dir: panel.cwd.clone(),
+            });
+        }
+    } else if !dropped.is_empty() {
+        panel.message = Some("dropped outside this folder list — nothing uploaded".into());
+    }
+
     let selected = panel.selected_entry().cloned();
     ui.horizontal(|ui| {
         let can_download = ready && selected.as_ref().is_some_and(|e| !e.is_dir);
@@ -1597,6 +1697,29 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
                     is_dir: e.is_dir,
                 });
             }
+        }
+        // Transfer history used to be its own always-visible box at the
+        // bottom of the panel; it now lives here and only takes space while
+        // it is open.
+        if !panel.transfers.is_empty() {
+            let running = panel
+                .transfers
+                .iter()
+                .filter(|t| matches!(t.state, TransferState::Running))
+                .count();
+            let text = if running > 0 {
+                format!("Transfers ({running} running)")
+            } else {
+                format!("Transfers ({})", panel.transfers.len())
+            };
+            ui.menu_button(text, |ui| {
+                ui.set_min_width(460.0);
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        draw_transfer_rows(ui, &panel.transfers, &mut actions);
+                    });
+            });
         }
     });
 
@@ -1683,62 +1806,77 @@ pub fn draw_sftp(ui: &mut egui::Ui, panel: &mut SftpPanel) -> Vec<SftpAction> {
         }
     });
 
-    if !panel.transfers.is_empty() {
-        ui.separator();
-        ui.label(egui::RichText::new("Transfers").strong());
-        egui::ScrollArea::vertical()
-            .max_height(120.0)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for t in &panel.transfers {
-                    ui.horizontal(|ui| {
-                        let frac = if matches!(t.state, TransferState::Done) {
-                            1.0
-                        } else if t.total > 0 {
-                            (t.done as f32 / t.total as f32).min(1.0)
-                        } else {
-                            0.0
-                        };
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .desired_width(160.0)
-                                .show_percentage(),
-                        );
-                        ui.label(&t.label);
-                        if let Some(d) = &t.detail {
-                            ui.label(egui::RichText::new(d).weak());
-                        }
-                        match &t.state {
-                            TransferState::Running => {
-                                if ui.button("Cancel").clicked() {
-                                    actions.push(SftpAction::Cancel(t.id));
-                                }
-                            }
-                            TransferState::Done => {
-                                ui.label(egui::RichText::new("done").weak());
-                            }
-                            TransferState::Cancelled => {
-                                ui.label(egui::RichText::new("cancelled").weak());
-                            }
-                            TransferState::Skipped => {
-                                ui.label(egui::RichText::new("skipped (exists)").weak());
-                            }
-                            TransferState::Failed(m) => {
-                                ui.label(
-                                    egui::RichText::new(m)
-                                        .color(egui::Color32::from_rgb(235, 130, 120)),
-                                );
-                                if t.retry.is_some() && ui.button("Retry").clicked() {
-                                    actions.push(SftpAction::Retry(t.id));
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-    }
-
     actions
+}
+
+/// Height for the file list: everything the panel still has, minus the fixed
+/// rows underneath it (action buttons, the optional rename dialog, the local
+/// and upload pickers).
+///
+/// The list never shrinks below 96 px — a window too short for that clips the
+/// footer instead of leaving the list with no visible row at all.
+fn list_height(available: f32, has_dialog: bool) -> f32 {
+    let footer = if has_dialog { 142.0 } else { 116.0 };
+    (available - footer).max(96.0)
+}
+
+/// One row per transfer: bar, label, then whatever the state allows
+/// (cancel / retry) or says (done / skipped / error).
+///
+/// Shared by the "Transfers" menu button and, indirectly, the live bar above
+/// the list, so a finished row looks the same wherever it is seen.
+fn draw_transfer_rows(ui: &mut egui::Ui, transfers: &[Transfer], actions: &mut Vec<SftpAction>) {
+    if transfers.is_empty() {
+        ui.label(egui::RichText::new("no transfers yet").weak());
+        return;
+    }
+    for t in transfers {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::ProgressBar::new(transfer_fraction(t))
+                    .desired_width(160.0)
+                    .show_percentage(),
+            );
+            ui.label(&t.label);
+            if let Some(d) = &t.detail {
+                ui.label(egui::RichText::new(d).weak());
+            }
+            match &t.state {
+                TransferState::Running => {
+                    if ui.button("Cancel").clicked() {
+                        actions.push(SftpAction::Cancel(t.id));
+                    }
+                }
+                TransferState::Done => {
+                    ui.label(egui::RichText::new("done").weak());
+                }
+                TransferState::Cancelled => {
+                    ui.label(egui::RichText::new("cancelled").weak());
+                }
+                TransferState::Skipped => {
+                    ui.label(egui::RichText::new("skipped (exists)").weak());
+                }
+                TransferState::Failed(m) => {
+                    ui.label(egui::RichText::new(m).color(egui::Color32::from_rgb(235, 130, 120)));
+                    if t.retry.is_some() && ui.button("Retry").clicked() {
+                        actions.push(SftpAction::Retry(t.id));
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Progress in `0.0..=1.0`; a finished transfer is always full, even when the
+/// server never reported a total size.
+fn transfer_fraction(t: &Transfer) -> f32 {
+    if matches!(t.state, TransferState::Done) {
+        1.0
+    } else if t.total > 0 {
+        (t.done as f32 / t.total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1797,6 +1935,57 @@ pub fn safe_name(name: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The list must take the slack of a tall window and still leave the
+    /// footer's rows on screen when the window is only just tall enough.
+    #[test]
+    fn list_height_absorbs_the_slack() {
+        assert_eq!(list_height(600.0, false), 484.0);
+        assert_eq!(
+            list_height(600.0, true),
+            458.0,
+            "an open rename dialog costs its own row"
+        );
+        // Exactly the footer: the list keeps its 96 px minimum.
+        assert_eq!(list_height(116.0, false), 96.0);
+        // Too short for both: the list wins, the footer is clipped.
+        assert_eq!(list_height(80.0, false), 96.0);
+    }
+
+    /// A finished transfer is full even when the server never sent a size, and
+    /// a running one with an unknown total must not read as "complete".
+    #[test]
+    fn transfer_fraction_covers_unknown_totals() {
+        let mut t = Transfer {
+            id: 1,
+            label: "upload 1 file(s)".into(),
+            detail: None,
+            done: 0,
+            total: 0,
+            state: TransferState::Running,
+            retry: None,
+        };
+        assert_eq!(transfer_fraction(&t), 0.0);
+
+        t.done = 5;
+        assert_eq!(
+            transfer_fraction(&t),
+            0.0,
+            "no total means no progress to show"
+        );
+
+        t.state = TransferState::Done;
+        assert_eq!(transfer_fraction(&t), 1.0);
+
+        t.state = TransferState::Running;
+        t.total = 10;
+        t.done = 25; // a server may report more bytes than the advertised size
+        assert_eq!(
+            transfer_fraction(&t),
+            1.0,
+            "progress must stay inside 0..=1"
+        );
+    }
 
     #[test]
     fn joins_and_climbs_remote_paths() {
@@ -2067,30 +2256,5 @@ mod tests {
         assert_eq!(ConflictPolicy::default(), ConflictPolicy::Overwrite);
         assert_eq!(ConflictPolicy::default().label(), "replace");
         assert_eq!(ConflictPolicy::Skip.label(), "skip");
-    }
-
-    #[test]
-    fn staged_drag_becomes_ready_only_for_its_own_transfer() {
-        let mut p = SftpPanel::default();
-        p.add_transfer(20, "stage a.bin for drag".into());
-        p.set_retry(
-            20,
-            RetryJob::Download {
-                remote: "/srv/a.bin".into(),
-                local: PathBuf::from("/tmp/pt-gui-drag/x-a.bin"),
-            },
-        );
-        p.pending_drag = Some(20);
-        // A done event for another op must not arm the drag.
-        p.add_transfer(21, "get other".into());
-        p.apply(SftpEvent::Done { op: 21, bytes: 1 });
-        assert!(p.drag_ready.is_none());
-        assert_eq!(p.pending_drag, Some(20));
-        p.apply(SftpEvent::Done { op: 20, bytes: 9 });
-        assert_eq!(
-            p.drag_ready.as_deref(),
-            Some(std::path::Path::new("/tmp/pt-gui-drag/x-a.bin"))
-        );
-        assert!(p.pending_drag.is_none());
     }
 }
