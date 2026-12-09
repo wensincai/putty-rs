@@ -1532,6 +1532,26 @@ fn copy_selection(sess: &Session, ui: &egui::Ui) {
     ui.ctx().copy_text(text);
 }
 
+/// Whether a clipboard-copy keyboard event should interrupt the remote job.
+///
+/// On Windows/Linux egui-winit folds Ctrl+C *and* Ctrl+Shift+C into `Event::Copy`
+/// (its `is_copy_command` early-returns, so no `Event::Key` is emitted). Only the
+/// live Shift modifier tells them apart. A bare Ctrl+C always means ^C — a
+/// terminal must be able to interrupt `less`/`top`/`tail -f` even when a single
+/// click has left a one-cell selection behind. Copying is Ctrl+Shift+C, as the
+/// sidebar says. On macOS `Event::Copy` is ⌘C (always copy); Ctrl+C arrives as
+/// a plain Key event and is handled by the `Event::Key` arm below.
+fn copy_event_interrupts(shift: bool) -> bool {
+    cfg!(not(target_os = "macos")) && !shift
+}
+
+/// A one-cell selection (both ends equal) is just a focus click, not something
+/// the user deliberately selected. Only a real, spanning selection is eligible
+/// for the Windows-console "select then Enter to copy" gesture.
+fn selection_is_real(sel: Option<Selection>) -> bool {
+    matches!(sel, Some((a, b, _)) if a != b)
+}
+
 /// Send one mouse event to the remote application. `btn` follows the xterm
 /// convention (0/1/2 buttons, +4 shift/+8 alt/+16 ctrl applied here, +32 for
 /// motion, 64/65 wheel). Encodes SGR (1006) when enabled, X10 otherwise.
@@ -1940,7 +1960,7 @@ impl eframe::App for App {
                 ui.label(
                     egui::RichText::new(
                         "Click the terminal first so it has keyboard focus.\n\
-                         Ctrl+Shift+C copies the selection.",
+                         Select text, then Enter to copy; Ctrl+Shift+C also works.",
                     )
                     .small()
                     .weak(),
@@ -2589,15 +2609,12 @@ fn draw_terminal(
                     }
                     continue;
                 }
-                // Ctrl+C: copy the selection when there is one (Windows
-                // Terminal convention); with no selection it still sends
-                // ^C to the shell.
+                // Ctrl+C (macOS, where ⌘C is the copy shortcut): always send
+                // ^C to interrupt the foreground job. On Windows/Linux this
+                // arm is unreachable — egui-winit consumes Ctrl+C as Event::Copy
+                // and the arm above handles it. Copying is Ctrl+Shift+C there.
                 if modifiers.ctrl && !modifiers.shift && key == egui::Key::C {
-                    if sess.selection.is_some() {
-                        copy_selection(sess, ui);
-                    } else {
-                        let _ = sess.input.send(InputMsg::Data(vec![0x03]));
-                    }
+                    let _ = sess.input.send(InputMsg::Data(vec![0x03]));
                     continue;
                 }
                 // Shift+PageUp/PageDown: local scrollback, like PuTTY.
@@ -2627,12 +2644,48 @@ fn draw_terminal(
                     }
                 }
                 sess.ghost = ghost;
+                // Windows-console (PowerShell/cmd QuickEdit) convention:
+                // select text with the mouse, then press Enter to copy it.
+                // A plain click leaves a one-cell selection that must NOT swallow
+                // Enter — the shell still needs it to run commands. Escape cancels
+                // the selection without copying. Both need a *real* selection and
+                // no modifier keys, so they never interfere with Ctrl/Meta combos.
+                let plain =
+                    !modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd;
+                if plain && selection_is_real(sess.selection) {
+                    match key {
+                        egui::Key::Enter => {
+                            copy_selection(sess, ui);
+                            sess.selection = None;
+                            sess.drag_anchor = None;
+                            pt_dragout::log("terminal: Enter copied selection (PowerShell style)");
+                            continue;
+                        }
+                        egui::Key::Escape => {
+                            sess.selection = None;
+                            sess.drag_anchor = None;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(bytes) = key_bytes(key, modifiers, app_cursor) {
                     let _ = sess.input.send(InputMsg::Data(bytes));
                 }
             }
-            // Windows: Ctrl+Insert. Paste comes through on Shift+Insert.
-            egui::Event::Copy if focused => copy_selection(sess, ui),
+            // Windows/Linux: Ctrl+C (and Ctrl+Shift+C, Ctrl+Insert) land here
+            // because egui-winit consumes the Key event for clipboard shortcuts.
+            // Ctrl+Shift+C copies; a bare Ctrl+C must go down the SSH channel as
+            // ^C so the foreground pager/process exits — regardless of any
+            // single-cell selection a focus click may have left behind.
+            egui::Event::Copy if focused => {
+                if copy_event_interrupts(cur_mods.shift) {
+                    pt_dragout::log("terminal: Ctrl+C (no Shift) -> sending ^C 0x03 to SSH");
+                    let _ = sess.input.send(InputMsg::Data(vec![0x03]));
+                } else {
+                    copy_selection(sess, ui);
+                }
+            }
             egui::Event::Paste(s) if focused => {
                 let _ = sess
                     .input
@@ -2723,8 +2776,10 @@ fn draw_terminal(
         }
         if resp.drag_stopped() {
             sess.drag_anchor = None;
-            // PuTTY (Windows) copies the selection as soon as it is made.
-            copy_selection(sess, ui);
+            // Explicit-copy mode (Windows-console PowerShell style): dragging
+            // only highlights. Enter copies, Ctrl+Shift+C also copies. Never
+            // overwrite the system clipboard on selection — the user may have
+            // copied something elsewhere intending to paste it in here.
         }
 
         // right-click pastes (PuTTY Windows default)
@@ -2832,6 +2887,28 @@ mod tests {
 
     fn kb(k: egui::Key, mods: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
         key_bytes(k, mods, app_cursor)
+    }
+
+    #[test]
+    fn copy_event_semantics() {
+        // On Windows/Linux a bare Ctrl+C means ^C even when a focus click left
+        // a one-cell selection behind — that is why "has selection" is not
+        // consulted here at all.
+        assert_eq!(copy_event_interrupts(false), cfg!(not(target_os = "macos")));
+        // Ctrl+Shift+C is the documented copy shortcut — never ^C.
+        assert!(!copy_event_interrupts(true));
+    }
+
+    #[test]
+    fn only_spanning_selection_is_copyable() {
+        use SelKind::Stream;
+        // A focus click leaves a one-cell selection — Enter must still reach
+        // the shell, so it is not eligible for select-then-Enter copying.
+        assert!(!selection_is_real(Some(((3, 7), (3, 7), Stream))));
+        // A real drag, horizontal or vertical, is eligible.
+        assert!(selection_is_real(Some(((3, 7), (3, 12), Stream))));
+        assert!(selection_is_real(Some(((3, 7), (9, 2), Stream))));
+        assert!(!selection_is_real(None));
     }
 
     #[test]
